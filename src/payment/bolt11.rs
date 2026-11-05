@@ -68,9 +68,15 @@ pub struct Bolt11Payment {
 	router: Arc<Router>,
 	#[cfg(feature = "uniffi")]
 	panics_at_build: u64,
+	shutdown_owner: Option<Arc<()>>,
 }
 
 impl Bolt11Payment {
+	pub(crate) fn with_shutdown_owner(mut self, owner: Arc<()>) -> Self {
+		self.shutdown_owner = Some(owner);
+		self
+	}
+
 	pub(crate) fn new(
 		runtime: Arc<RuntimeControl>, channel_manager: Arc<ChannelManager>,
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
@@ -80,6 +86,7 @@ impl Bolt11Payment {
 		router: Arc<Router>, #[cfg(feature = "uniffi")] panics_at_build: u64,
 	) -> Self {
 		Self {
+			shutdown_owner: None,
 			runtime,
 			channel_manager,
 			connection_manager,

@@ -49,6 +49,7 @@ use crate::fee_estimator::{
 };
 use crate::io::utils::write_node_metrics;
 use crate::logger::{log_bytes, log_error, log_info, log_trace, LdkLogger, Logger};
+use crate::quiescence::{ShutdownError, WorkTracker};
 use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::NodeMetrics;
 
@@ -165,6 +166,8 @@ struct ConnectPolicy {
 	total_timeout: Duration,
 	/// Bounds the attempts under way, those of earlier calls included.
 	threads: Arc<ConnectThreads>,
+	// Per node, even when two nodes share the per-server thread cap.
+	native_work: Arc<WorkTracker>,
 }
 
 impl ConnectPolicy {
@@ -176,6 +179,7 @@ impl ConnectPolicy {
 			backoff: ELECTRUM_START_CONNECT_BACKOFF,
 			total_timeout: connection_timeout + ELECTRUM_START_CONNECT_DNS_MARGIN,
 			threads: connect_threads_for(server_url),
+			native_work: Arc::new(WorkTracker::default()),
 		}
 	}
 }
@@ -210,13 +214,14 @@ fn connect_with_retries<T: Send + 'static, E: Display + Send + 'static>(
 	what: &str, policy: &ConnectPolicy, logger: &Logger, retryable: impl Fn(&E) -> bool,
 	connect: Arc<dyn Fn() -> Result<T, E> + Send + Sync>,
 ) -> Result<T, ConnectFailure<E>> {
-	let ConnectPolicy { attempts, backoff, total_timeout, threads } = policy;
+	let ConnectPolicy { attempts, backoff, total_timeout, threads, native_work } = policy;
 	let (attempts, backoff, total_timeout) = (*attempts, *backoff, *total_timeout);
 	let deadline = Instant::now() + total_timeout;
 	let hedge_after = total_timeout / 3;
 	let (sender, receiver) = channel();
 	let start_attempt = || {
 		let Some(guard) = threads.try_begin() else { return false };
+		let Ok(permit) = native_work.admit() else { return false };
 		let (connect, sender) = (Arc::clone(&connect), sender.clone());
 		let attempt = move || {
 			let _guard = guard;
@@ -225,7 +230,9 @@ fn connect_with_retries<T: Send + 'static, E: Display + Send + 'static>(
 				Err(_) => ConnectAttempt::Panicked,
 			};
 			// Nobody listens anymore if the call has returned.
+			let failed = matches!(outcome, ConnectAttempt::Panicked);
 			drop(sender.send(outcome));
+			permit.complete(failed.then_some(ShutdownError::TaskFailed));
 		};
 		std::thread::Builder::new().name("electrum-connect".to_owned()).spawn(attempt).is_ok()
 	};
@@ -519,6 +526,7 @@ pub(super) struct ElectrumChainSource {
 	pub(super) address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
 	logger: Arc<Logger>,
 	pub(super) node_metrics: Arc<RwLock<NodeMetrics>>,
+	native_work: Arc<WorkTracker>,
 }
 
 impl ElectrumChainSource {
@@ -532,6 +540,7 @@ impl ElectrumChainSource {
 		let onchain_wallet_sync_status = Mutex::new(WalletSyncStatus::Completed);
 		let lightning_wallet_sync_status = Mutex::new(WalletSyncStatus::Completed);
 		Self {
+			native_work: Arc::new(WorkTracker::default()),
 			server_url,
 			sync_config,
 			electrum_runtime_status,
@@ -560,15 +569,16 @@ impl ElectrumChainSource {
 		}
 		// Connect without holding the status lock, so that `Filter` registrations and
 		// `begin_shutdown` never wait behind connection attempts.
-		let client = Arc::new(ElectrumRuntimeClient::new(
+		let client = ElectrumRuntimeClient::new_tracked(
 			self.server_url.clone(),
 			runtime_handle,
 			Arc::clone(&self.config),
 			Arc::clone(&self.logger),
 			self.sync_config.connection_timeout_secs,
 			!nothing_to_watch,
-		)?);
-		self.electrum_runtime_status.write().unwrap().install(client);
+			Arc::clone(&self.native_work),
+		)?;
+		self.electrum_runtime_status.write().unwrap().install(Arc::new(client));
 		Ok(())
 	}
 
@@ -576,6 +586,11 @@ impl ElectrumChainSource {
 	pub(super) fn tx_sync_connected(&self) -> Option<bool> {
 		let client = self.electrum_runtime_status.read().unwrap().client()?;
 		Some(client.tx_sync.connected().is_some())
+	}
+
+	pub(super) fn close_and_drain(&self, timeout: Duration) -> Result<(), ShutdownError> {
+		self.native_work.close();
+		tokio::task::block_in_place(|| self.native_work.wait(timeout))
 	}
 
 	pub(super) fn stop(&self) {
@@ -1191,12 +1206,29 @@ struct ElectrumRuntimeClient {
 	config: Arc<Config>,
 	logger: Arc<Logger>,
 	confirm_gate: Arc<ConfirmGate>,
+	native_work: Arc<WorkTracker>,
 }
 
 impl ElectrumRuntimeClient {
+	#[cfg(test)]
 	fn new(
 		server_url: String, runtime_handle: Handle, config: Arc<Config>, logger: Arc<Logger>,
 		connection_timeout_secs: u64, connect_tx_sync_now: bool,
+	) -> Result<Self, Error> {
+		Self::new_tracked(
+			server_url,
+			runtime_handle,
+			config,
+			logger,
+			connection_timeout_secs,
+			connect_tx_sync_now,
+			Arc::new(WorkTracker::default()),
+		)
+	}
+
+	fn new_tracked(
+		server_url: String, runtime_handle: Handle, config: Arc<Config>, logger: Arc<Logger>,
+		connection_timeout_secs: u64, connect_tx_sync_now: bool, native_work: Arc<WorkTracker>,
 	) -> Result<Self, Error> {
 		// Every socket operation needs a finite bound so a cancelled blocking job eventually
 		// completes and cannot hold owned-runtime shutdown open indefinitely.
@@ -1207,8 +1239,10 @@ impl ElectrumRuntimeClient {
 			.timeout(Some(timeout))
 			.build();
 
-		let connect_policy =
-			ConnectPolicy::for_start(&server_url, Duration::from_secs(timeout as u64));
+		let connect_policy = ConnectPolicy {
+			native_work,
+			..ConnectPolicy::for_start(&server_url, Duration::from_secs(timeout as u64))
+		};
 		let connect_main: ConnectMainClient = {
 			let (server_url, electrum_config) = (server_url.clone(), electrum_config.clone());
 			Arc::new(move || MainElectrumClient::connect(&server_url, &electrum_config))
@@ -1288,6 +1322,7 @@ impl ElectrumRuntimeClient {
 			tx_sync.install(new_tx_sync(client)?);
 		}
 		Ok(Self {
+			native_work: connect_policy.native_work,
 			main_client: Arc::new(RwLock::new(Arc::new(main_client))),
 			additional_client: tokio::sync::OnceCell::new(),
 			connect_main,
@@ -1296,6 +1331,21 @@ impl ElectrumRuntimeClient {
 			config,
 			logger,
 			confirm_gate: Arc::new(ConfirmGate::new()),
+		})
+	}
+
+	fn spawn_blocking<F, T>(&self, operation: F) -> JoinHandle<T>
+	where
+		F: FnOnce() -> T + Send + 'static,
+		T: Send + 'static,
+	{
+		// Strict shutdown closes this tracker only after its original callers have drained.
+		let permit =
+			self.native_work.admit().expect("original Electrum callers must precede closure");
+		self.runtime_handle.spawn_blocking(move || {
+			let result = operation();
+			permit.complete(None);
+			result
 		})
 	}
 
@@ -1317,7 +1367,6 @@ impl ElectrumRuntimeClient {
 			.get_or_try_init(|| async {
 				let connect = Arc::clone(&self.connect_main);
 				let client = self
-					.runtime_handle
 					.spawn_blocking(move || connect())
 					.await
 					.map_err(|_| Error::ConnectionFailed)?
@@ -1339,11 +1388,9 @@ impl ElectrumRuntimeClient {
 		let electrum_client = Arc::clone(&client.electrum_client);
 		// Bounded like a sync request: electrum-client retries a hung ping at its socket timeout.
 		let deadline = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
-		let ping = tokio::time::timeout(
-			deadline,
-			self.runtime_handle.spawn_blocking(move || electrum_client.ping()),
-		)
-		.await;
+		let ping =
+			tokio::time::timeout(deadline, self.spawn_blocking(move || electrum_client.ping()))
+				.await;
 		// Any failure counts: a ping that timed out on an idle connection means a hung one.
 		let failure = match ping {
 			Ok(Ok(Ok(_))) => None,
@@ -1387,7 +1434,7 @@ impl ElectrumRuntimeClient {
 			Arc::clone(&self.logger),
 			Arc::clone(failed),
 		);
-		self.runtime_handle.spawn_blocking(move || {
+		self.spawn_blocking(move || {
 			let is_current = || Arc::ptr_eq(&main_client.read().unwrap(), &failed);
 			if !is_current() {
 				return true;
@@ -1425,10 +1472,8 @@ impl ElectrumRuntimeClient {
 		let script = address.script_pubkey();
 		let main_client = self.main_client();
 		let electrum_client = Arc::clone(&main_client.electrum_client);
-		let balance_result = self
-			.runtime_handle
-			.spawn_blocking(move || electrum_client.script_get_balance(&script))
-			.await;
+		let balance_result =
+			self.spawn_blocking(move || electrum_client.script_get_balance(&script)).await;
 
 		match balance_result {
 			Ok(Ok(balance)) => {
@@ -1451,7 +1496,7 @@ impl ElectrumRuntimeClient {
 	/// background, for the next sync to use.
 	async fn connect_tx_sync(&self) -> Result<Arc<TxSyncClient>, Error> {
 		let tx_sync = Arc::clone(&self.tx_sync);
-		let connect = self.runtime_handle.spawn_blocking(move || tx_sync.get_or_connect());
+		let connect = self.spawn_blocking(move || tx_sync.get_or_connect());
 		let deadline = Duration::from_secs(LDK_WALLET_SYNC_TIMEOUT_SECS);
 		match tokio::time::timeout(deadline, connect).await {
 			Ok(Ok(Ok(Some(tx_sync)))) => Ok(tx_sync),
@@ -1484,7 +1529,7 @@ impl ElectrumRuntimeClient {
 			Some(tx_sync) => tx_sync,
 			None => self.connect_tx_sync().await?,
 		};
-		let spawn_fut = self.runtime_handle.spawn_blocking(move || tx_sync.sync(confirmables));
+		let spawn_fut = self.spawn_blocking(move || tx_sync.sync(confirmables));
 		let timeout_fut =
 			tokio::time::timeout(Duration::from_secs(LDK_WALLET_SYNC_TIMEOUT_SECS), spawn_fut);
 
@@ -1525,7 +1570,7 @@ impl ElectrumRuntimeClient {
 		let bdk_electrum_client = Arc::clone(&main_client.bdk_electrum_client);
 		bdk_electrum_client.populate_tx_cache(cached_txs);
 
-		let spawn_fut = self.runtime_handle.spawn_blocking(move || {
+		let spawn_fut = self.spawn_blocking(move || {
 			bdk_electrum_client.full_scan(request, settings.stop_gap, settings.batch_size, true)
 		});
 		let wallet_sync_timeout_fut = tokio::time::timeout(timeout, spawn_fut);
@@ -1561,9 +1606,8 @@ impl ElectrumRuntimeClient {
 		let bdk_electrum_client = Arc::clone(&main_client.bdk_electrum_client);
 		bdk_electrum_client.populate_tx_cache(cached_txs);
 
-		let spawn_fut = self
-			.runtime_handle
-			.spawn_blocking(move || bdk_electrum_client.sync(request, batch_size, true));
+		let spawn_fut =
+			self.spawn_blocking(move || bdk_electrum_client.sync(request, batch_size, true));
 		let wallet_sync_timeout_fut = tokio::time::timeout(timeout, spawn_fut);
 
 		let result = match wallet_sync_timeout_fut.await {
@@ -1631,8 +1675,7 @@ impl ElectrumRuntimeClient {
 		let tx_bytes = tx.encode();
 		let blocking_tx = tx.clone();
 		// A timed-out spawn_blocking task may continue on its thread. Its result is unknown.
-		let task =
-			self.runtime_handle.spawn_blocking(move || client.transaction_broadcast(&blocking_tx));
+		let task = self.spawn_blocking(move || client.transaction_broadcast(&blocking_tx));
 		match tokio::time::timeout(timeout, task).await {
 			Ok(Ok(Ok(actual))) if actual == expected => {
 				log_trace!(self.logger, "Successfully broadcast transaction {}", expected);
@@ -1709,8 +1752,7 @@ impl ElectrumRuntimeClient {
 			batch.estimate_fee(num_blocks);
 		}
 
-		let spawn_fut =
-			self.runtime_handle.spawn_blocking(move || electrum_client.batch_call(&batch));
+		let spawn_fut = self.spawn_blocking(move || electrum_client.batch_call(&batch));
 
 		let timeout_fut = tokio::time::timeout(
 			Duration::from_secs(FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS),
@@ -2289,7 +2331,13 @@ mod tests {
 		let started = Instant::now();
 		let res = connect_with_retries(
 			"test server",
-			&ConnectPolicy { attempts, backoff, total_timeout, threads: test_connect_threads() },
+			&ConnectPolicy {
+				attempts,
+				backoff,
+				total_timeout,
+				threads: test_connect_threads(),
+				native_work: Arc::default(),
+			},
 			&logger,
 			electrum_connect_retryable,
 			Arc::new(move || {
@@ -2370,6 +2418,7 @@ mod tests {
 			attempts: 3,
 			backoff: Duration::from_millis(10),
 			total_timeout,
+			native_work: Arc::default(),
 			threads,
 		};
 		let res = connect_with_retries(
@@ -2551,6 +2600,7 @@ mod tests {
 				backoff: ELECTRUM_START_CONNECT_BACKOFF,
 				total_timeout: Duration::from_secs(10),
 				threads: test_connect_threads(),
+				native_work: Arc::default(),
 			},
 			runtime.handle().clone(),
 			Arc::new(Config::default()),
@@ -3267,6 +3317,46 @@ mod tests {
 		let _ = release_server_tx.send(());
 		server_thread.join().unwrap();
 		thread::sleep(Duration::from_millis(500));
+	}
+
+	#[test]
+	fn strict_drain_retains_blocking_callback_after_outer_waiter_is_cancelled() {
+		let server = FakeElectrumServer::start();
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(logger.clone()).unwrap();
+		let client = test_runtime_client(&server, &runtime, logger);
+		let (started, observed) = sync_channel(1);
+		let (release, held) = sync_channel(1);
+		let blocking = Arc::new(BlockingConfirm {
+			calls: AtomicUsize::new(0),
+			started: Mutex::new(Some(started)),
+			release: Mutex::new(held),
+		});
+		let delegate: Arc<dyn Confirm + Sync + Send> = blocking.clone();
+		let confirm = ShutdownAwareConfirm::new(
+			Arc::downgrade(&client.confirm_gate),
+			vec![Arc::downgrade(&delegate)],
+		);
+		let task = client.spawn_blocking(move || {
+			confirm.best_block_updated(&genesis_block(Network::Regtest).header, 0);
+		});
+		observed.recv_timeout(Duration::from_secs(2)).unwrap();
+		// Dropping/aborting the async waiter cannot stop this already-running blocking callback.
+		let outer = runtime.handle().spawn(async move {
+			task.await.unwrap();
+		});
+		outer.abort();
+		assert!(runtime.block_on(outer).unwrap_err().is_cancelled());
+		client.begin_shutdown();
+		client.native_work.close();
+		assert_eq!(
+			client.native_work.wait(Duration::from_millis(20)),
+			Err(crate::ShutdownError::TimedOut)
+		);
+		release.send(()).unwrap();
+		assert_eq!(client.native_work.wait(Duration::from_secs(2)), Ok(()));
+		assert_eq!(blocking.calls.load(Ordering::Acquire), 1);
+		assert!(client.native_work.admit().is_err());
 	}
 
 	#[test]
