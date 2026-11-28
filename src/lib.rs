@@ -110,7 +110,7 @@ use std::default::Default;
 use std::net::ToSocketAddrs;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use balance::{AddressTypeBalance, BalanceDetails, LightningBalance, PendingSweepBalance};
@@ -251,6 +251,16 @@ fn handle_background_processor_failure(
 	runtime.cancel_tracked_tasks();
 }
 
+/// Disconnects all peers. This takes channel locks an earlier panic may have poisoned, and the
+/// rest of a shutdown has to happen regardless.
+fn disconnect_peers(peer_manager: &PeerManager, logger: &Arc<Logger>) {
+	let disconnect = std::panic::AssertUnwindSafe(|| peer_manager.disconnect_all_peers());
+	match std::panic::catch_unwind(disconnect) {
+		Ok(()) => log_debug!(logger, "Disconnected all network peers."),
+		Err(_) => log_error!(logger, "Failed to disconnect all network peers."),
+	}
+}
+
 #[derive(Default)]
 pub(crate) struct RgsPeerRecoveryExclusions {
 	node_ids: tokio::sync::RwLock<HashSet<PublicKey>>,
@@ -333,7 +343,7 @@ impl Node {
 	/// With a VSS store, returns [`Error::PersistenceFailed`] if another [`Node`] has been built on
 	/// the same VSS store and wallet since this one: build a new [`Node`] to continue.
 	pub fn start(&self) -> Result<(), Error> {
-		let _lifecycle_lock = self.lifecycle_lock.lock().unwrap();
+		let _lifecycle_lock = self.lock_lifecycle();
 		if *self.is_running.read().unwrap() {
 			return Err(Error::AlreadyRunning);
 		}
@@ -382,6 +392,12 @@ impl Node {
 	}
 
 	fn start_services(&self) -> Result<(), Error> {
+		let background_processor_generation =
+			self.background_processor_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+		// Before anything else, so that a panic during startup is caught too.
+		#[cfg(feature = "uniffi")]
+		self.spawn_panic_guard(background_processor_generation);
+
 		// Start up any runtime-dependant chain sources (e.g. Electrum)
 		// Electrum needs execution access without owning the runtime lifecycle.
 		let runtime_handle = self.runtime.handle().clone();
@@ -737,8 +753,6 @@ impl Node {
 		let background_scorer = Arc::clone(&self.scorer);
 		let background_is_running = Arc::clone(&self.is_running);
 		let background_processor_failed = Arc::clone(&self.background_processor_failed);
-		let background_processor_generation =
-			self.background_processor_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 		let current_background_processor_generation =
 			Arc::clone(&self.background_processor_generation);
 		let background_runtime = self.runtime.control();
@@ -798,9 +812,11 @@ impl Node {
 			},
 		);
 
-		// After the processor's spawn, so that there is a task to abort.
+		// A panic during startup reaches the guard before there is a processor to abort.
 		#[cfg(feature = "uniffi")]
-		self.spawn_panic_guard(background_processor_generation);
+		if panic::count() != self.panics_at_build {
+			self.runtime.abort_background_processor_task();
+		}
 
 		if let Some(liquidity_source) = self.liquidity_source.as_ref() {
 			let mut stop_liquidity_handler = self.stop_sender.subscribe();
@@ -829,6 +845,12 @@ impl Node {
 			return Err(Error::PersistenceFailed);
 		}
 		Ok(())
+	}
+
+	/// A panic inside `start` or `stop` poisons this lock, which guards no data: a later `stop`,
+	/// also the one `Drop` runs, still has to clean up.
+	fn lock_lifecycle(&self) -> MutexGuard<'_, ()> {
+		self.lifecycle_lock.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// Fail-stops this node on the first panic since it was built: no further event processing or
@@ -864,11 +886,7 @@ impl Node {
 				generation,
 				&current_generation,
 			);
-			// Disconnecting takes channel locks the panic may have poisoned.
-			let disconnect = std::panic::AssertUnwindSafe(|| peer_manager.disconnect_all_peers());
-			if std::panic::catch_unwind(disconnect).is_err() {
-				log_error!(logger, "Failed to disconnect peers after a panic.");
-			}
+			disconnect_peers(&peer_manager, &logger);
 		});
 	}
 
@@ -902,7 +920,7 @@ impl Node {
 	///
 	/// After this returns most API methods will return [`Error::NotRunning`].
 	pub fn stop(&self) -> Result<(), Error> {
-		let _lifecycle_lock = self.lifecycle_lock.lock().unwrap();
+		let _lifecycle_lock = self.lock_lifecycle();
 		if !*self.is_running.read().unwrap()
 			&& !self.background_processor_failed.load(Ordering::Acquire)
 		{
@@ -938,8 +956,7 @@ impl Node {
 		self.runtime.abort_cancellable_background_tasks();
 
 		// Disconnect all peers.
-		self.peer_manager.disconnect_all_peers();
-		log_debug!(self.logger, "Disconnected all network peers.");
+		disconnect_peers(&self.peer_manager, &self.logger);
 
 		// Wait until non-cancellable background tasks (mod LDK's background processor) are done.
 		self.runtime.wait_on_background_tasks();

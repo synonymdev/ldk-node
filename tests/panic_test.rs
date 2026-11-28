@@ -26,12 +26,17 @@ fn panic_stops_the_node_until_it_is_rebuilt() {
 	let mut config = random_config(true);
 	config.store_type = TestStoreType::Sqlite;
 	let node = setup_node(&chain_source, config.clone(), None);
+	let peer = setup_node(&chain_source, random_config(true), None);
+	let peer_address = peer.listening_addresses().unwrap().first().unwrap().clone();
+	node.connect(peer.node_id(), peer_address, false).unwrap();
+	let connected = || node.list_peers().iter().any(|p| p.is_connected);
+	assert!(connected());
 
 	assert!(std::thread::spawn(|| panic!("panic outside the node's own tasks")).join().is_err());
 
 	let deadline = Instant::now() + Duration::from_secs(10);
-	while node.status().is_running {
-		assert!(Instant::now() < deadline, "the node kept running after a panic");
+	while node.status().is_running || peer.status().is_running || connected() {
+		assert!(Instant::now() < deadline, "a node kept running or connected after a panic");
 		std::thread::sleep(Duration::from_millis(10));
 	}
 	assert!(matches!(node.start(), Err(NodeError::PersistenceFailed)));
