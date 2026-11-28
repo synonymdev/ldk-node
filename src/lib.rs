@@ -94,6 +94,8 @@ pub mod io;
 pub mod liquidity;
 pub mod logger;
 mod message_handler;
+#[cfg(feature = "uniffi")]
+mod panic;
 pub mod payment;
 mod peer_store;
 mod probe_handle;
@@ -220,6 +222,9 @@ pub struct Node {
 	is_running: Arc<RwLock<bool>>,
 	background_processor_failed: Arc<AtomicBool>,
 	background_processor_generation: Arc<AtomicU64>,
+	/// Panics recorded when this node was built; any later one stops it for good.
+	#[cfg(feature = "uniffi")]
+	panics_at_build: u64,
 	node_metrics: Arc<RwLock<NodeMetrics>>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
 	async_payments_role: Option<AsyncPaymentsRole>,
@@ -322,6 +327,9 @@ impl Node {
 	/// After this returns, the [`Node`] instance can be controlled via the provided API methods in
 	/// a thread-safe manner.
 	///
+	/// In bindings builds, a panic anywhere in the library stops every running node. A node built
+	/// before the panic then returns [`Error::PersistenceFailed`] here: build a new [`Node`].
+	///
 	/// With a VSS store, returns [`Error::PersistenceFailed`] if another [`Node`] has been built on
 	/// the same VSS store and wallet since this one: build a new [`Node`] to continue.
 	pub fn start(&self) -> Result<(), Error> {
@@ -330,6 +338,14 @@ impl Node {
 			return Err(Error::AlreadyRunning);
 		}
 		if self.background_processor_failed.load(Ordering::Acquire) {
+			return Err(Error::PersistenceFailed);
+		}
+		#[cfg(feature = "uniffi")]
+		if panic::count() != self.panics_at_build {
+			log_error!(
+				self.logger,
+				"Refusing to start: a panic occurred since this node was built."
+			);
 			return Err(Error::PersistenceFailed);
 		}
 		// Checked before waiting on detached work: a node whose store was replaced never starts.
@@ -782,6 +798,10 @@ impl Node {
 			},
 		);
 
+		// After the processor's spawn, so that there is a task to abort.
+		#[cfg(feature = "uniffi")]
+		self.spawn_panic_guard(background_processor_generation);
+
 		if let Some(liquidity_source) = self.liquidity_source.as_ref() {
 			let mut stop_liquidity_handler = self.stop_sender.subscribe();
 			let liquidity_handler = Arc::clone(&liquidity_source);
@@ -809,6 +829,47 @@ impl Node {
 			return Err(Error::PersistenceFailed);
 		}
 		Ok(())
+	}
+
+	/// Fail-stops this node on the first panic since it was built: no further event processing or
+	/// `ChannelManager` persistence, no background tasks and no peers.
+	#[cfg(feature = "uniffi")]
+	fn spawn_panic_guard(&self, generation: u64) {
+		let mut panics = panic::subscribe();
+		let panics_at_build = self.panics_at_build;
+		let logger = Arc::clone(&self.logger);
+		let is_running = Arc::clone(&self.is_running);
+		let failed = Arc::clone(&self.background_processor_failed);
+		let current_generation = Arc::clone(&self.background_processor_generation);
+		let runtime = self.runtime.control();
+		let chain_source = Arc::clone(&self.chain_source);
+		let peer_manager = Arc::clone(&self.peer_manager);
+		self.runtime.spawn_cancellable_background_task(async move {
+			let message = match panics.wait_for(|p| p.count != panics_at_build).await {
+				Ok(panics) => panics.last.clone(),
+				Err(_) => return,
+			};
+			// A stop in progress owns the shutdown and still has to wait for the processor.
+			if generation != current_generation.load(Ordering::Acquire) {
+				return;
+			}
+			runtime.abort_background_processor_task();
+			handle_background_processor_failure(
+				&lightning::io::Error::new(lightning::io::ErrorKind::Other, message),
+				&logger,
+				&is_running,
+				&failed,
+				&runtime,
+				&chain_source,
+				generation,
+				&current_generation,
+			);
+			// Disconnecting takes channel locks the panic may have poisoned.
+			let disconnect = std::panic::AssertUnwindSafe(|| peer_manager.disconnect_all_peers());
+			if std::panic::catch_unwind(disconnect).is_err() {
+				log_error!(logger, "Failed to disconnect peers after a panic.");
+			}
+		});
 	}
 
 	fn spawn_chain_sync_task(&self) {
@@ -887,19 +948,28 @@ impl Node {
 		self.chain_source.stop();
 		log_debug!(self.logger, "Stopped chain sources.");
 
-		// Stop the background processor.
-		self.background_processor_stop_sender
-			.send(())
-			.map(|_| {
-				log_trace!(self.logger, "Sent shutdown signal to background processor.");
-			})
-			.unwrap_or_else(|e| {
-				log_error!(
-					self.logger,
-					"Failed to send shutdown signal. This should never happen: {}",
-					e
-				);
-			});
+		// Stop the background processor. After a panic it is aborted instead, as the stop signal would
+		// have it persist state the panic may have left half updated.
+		#[cfg(feature = "uniffi")]
+		let panicked = panic::count() != self.panics_at_build;
+		#[cfg(not(feature = "uniffi"))]
+		let panicked = false;
+		if panicked {
+			self.runtime.abort_background_processor_task();
+		} else {
+			self.background_processor_stop_sender
+				.send(())
+				.map(|_| {
+					log_trace!(self.logger, "Sent shutdown signal to background processor.");
+				})
+				.unwrap_or_else(|e| {
+					log_error!(
+						self.logger,
+						"Failed to send shutdown signal. This should never happen: {}",
+						e
+					);
+				});
+		}
 
 		// Finally, wait until background processing stopped, at least until a timeout is reached.
 		let background_processor_result = self.runtime.wait_on_background_processor_task();
