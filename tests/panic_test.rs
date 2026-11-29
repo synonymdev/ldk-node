@@ -2,13 +2,16 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
+use common::logging::TestLogWriter;
 use common::{random_config, setup_node, TestChainSource, TestStoreType};
 use electrsd::corepc_node::{self, Node as BitcoinD};
 use ldk_node::config::ChannelConfig;
+use ldk_node::logger::{LogRecord, LogWriter};
 use ldk_node::{NodeError, UserChannelId};
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
@@ -20,6 +23,17 @@ fn setup_bitcoind() -> BitcoinD {
 	let mut bitcoind_conf = corepc_node::Conf::default();
 	bitcoind_conf.network = "regtest";
 	BitcoinD::with_conf(bitcoind_exe, &bitcoind_conf).unwrap()
+}
+
+/// Panics on another thread once `stop` has signalled the background processor and waits for it.
+struct PanicDuringStop;
+
+impl LogWriter for PanicDuringStop {
+	fn log(&self, record: LogRecord) {
+		if record.args.contains("Sent shutdown signal to background processor") {
+			assert!(std::thread::spawn(|| panic!("panic during stop")).join().is_err());
+		}
+	}
 }
 
 // A test binary of its own: the panic it raises stops every node in the process.
@@ -70,4 +84,9 @@ fn panic_stops_the_node_until_it_is_rebuilt() {
 
 	// `setup_node` starts the node and asserts that it runs.
 	setup_node(&chain_source, config, None).stop().unwrap();
+
+	let mut config = random_config(true);
+	config.log_writer = TestLogWriter::Custom(Arc::new(PanicDuringStop));
+	let node = setup_node(&chain_source, config, None);
+	assert!(matches!(node.stop(), Err(NodeError::PersistenceFailed)));
 }
