@@ -984,6 +984,10 @@ impl Node {
 		#[cfg(tokio_unstable)]
 		self.runtime.log_metrics();
 
+		// A panic during that wait ended the processor before its final persist.
+		#[cfg(feature = "uniffi")]
+		let panicked = panic::count() != self.panics_at_build;
+
 		log_info!(self.logger, "Shutdown complete.");
 		// Only now may a node be built on this node's VSS store: its writes have all been issued.
 		if let Some(fence) = &self.vss_store_fence {
@@ -1082,6 +1086,8 @@ impl Node {
 	///
 	/// **Note:** This **MUST** be called after each event has been handled.
 	pub fn event_handled(&self) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		panic::check(self.panics_at_build)?;
 		// We use our runtime for the sync variant to ensure `tokio::task::block_in_place` is
 		// always called if we'd ever hit this in an outer runtime context.
 		let fut = self.event_queue.event_handled();
@@ -1153,6 +1159,7 @@ impl Node {
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.logger),
 			Arc::clone(&self._router),
+			self.panics_at_build,
 		))
 	}
 
@@ -1636,6 +1643,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		splice_amount_sats: u64,
 	) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		panic::check(self.panics_at_build)?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -1751,6 +1760,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, address: &Address,
 		splice_amount_sats: u64,
 	) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		panic::check(self.panics_at_build)?;
 		let open_channels =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =
@@ -1885,6 +1896,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey, force: bool,
 		force_close_reason: Option<String>,
 	) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		panic::check(self.panics_at_build)?;
 		debug_assert!(
 			force_close_reason.is_none() || force,
 			"Reason can only be set for force closures"
@@ -1932,6 +1945,8 @@ impl Node {
 		&self, user_channel_id: &UserChannelId, counterparty_node_id: PublicKey,
 		channel_config: ChannelConfig,
 	) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		panic::check(self.panics_at_build)?;
 		let open_channels: Vec<LdkChannelDetails> =
 			self.channel_manager.list_channels_with_counterparty(&counterparty_node_id);
 		if let Some(channel_details) =

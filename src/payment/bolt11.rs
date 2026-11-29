@@ -66,6 +66,8 @@ pub struct Bolt11Payment {
 	is_running: Arc<RwLock<bool>>,
 	logger: Arc<Logger>,
 	router: Arc<Router>,
+	#[cfg(feature = "uniffi")]
+	panics_at_build: u64,
 }
 
 impl Bolt11Payment {
@@ -75,7 +77,7 @@ impl Bolt11Payment {
 		liquidity_source: Option<Arc<LiquiditySource<Arc<Logger>>>>,
 		payment_store: Arc<PaymentStore>, peer_store: Arc<PeerStore<Arc<Logger>>>,
 		config: Arc<Config>, is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
-		router: Arc<Router>,
+		router: Arc<Router>, #[cfg(feature = "uniffi")] panics_at_build: u64,
 	) -> Self {
 		Self {
 			runtime,
@@ -88,6 +90,8 @@ impl Bolt11Payment {
 			is_running,
 			logger,
 			router,
+			#[cfg(feature = "uniffi")]
+			panics_at_build,
 		}
 	}
 
@@ -360,6 +364,8 @@ impl Bolt11Payment {
 	pub fn claim_for_hash(
 		&self, payment_hash: PaymentHash, claimable_amount_msat: u64, preimage: PaymentPreimage,
 	) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		crate::panic::check(self.panics_at_build)?;
 		let payment_id = PaymentId(payment_hash.0);
 
 		let expected_payment_hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
@@ -420,6 +426,8 @@ impl Bolt11Payment {
 	/// [`receive_variable_amount_for_hash`]: Self::receive_variable_amount_for_hash
 	/// [`PaymentClaimable`]: crate::Event::PaymentClaimable
 	pub fn fail_for_hash(&self, payment_hash: PaymentHash) -> Result<(), Error> {
+		#[cfg(feature = "uniffi")]
+		crate::panic::check(self.panics_at_build)?;
 		let payment_id = PaymentId(payment_hash.0);
 
 		let update = PaymentDetailsUpdate {

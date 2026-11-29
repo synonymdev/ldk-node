@@ -17,6 +17,8 @@ use std::sync::{Once, OnceLock};
 use lightning::io::Error as LdkIoError;
 use tokio::sync::watch;
 
+use crate::Error;
+
 #[derive(Default)]
 pub(crate) struct Panics {
 	pub count: u64,
@@ -51,6 +53,14 @@ pub(crate) fn count() -> u64 {
 
 pub(crate) fn subscribe() -> watch::Receiver<Panics> {
 	sender().subscribe()
+}
+
+/// Refuses a call that changes channel state once a panic occurred since the node was built.
+pub(crate) fn check(panics_at_build: u64) -> Result<(), Error> {
+	if count() != panics_at_build {
+		return Err(Error::PersistenceFailed);
+	}
+	Ok(())
 }
 
 /// Runs `processor` until a panic is recorded on top of `panics_at_build`, then drops it, which

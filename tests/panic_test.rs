@@ -4,9 +4,13 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::Hash;
 use common::{random_config, setup_node, TestChainSource, TestStoreType};
 use electrsd::corepc_node::{self, Node as BitcoinD};
-use ldk_node::NodeError;
+use ldk_node::config::ChannelConfig;
+use ldk_node::{NodeError, UserChannelId};
+use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
 fn setup_bitcoind() -> BitcoinD {
 	let bitcoind_exe = std::env::var("BITCOIND_EXE")
@@ -39,6 +43,26 @@ fn panic_stops_the_node_until_it_is_rebuilt() {
 		assert!(Instant::now() < deadline, "a node kept running or connected after a panic");
 		std::thread::sleep(Duration::from_millis(10));
 	}
+
+	// Calls that change channel state are refused before they look at their arguments.
+	let channel = UserChannelId(0);
+	let refused = |result| matches!(result, Err(NodeError::PersistenceFailed));
+	assert!(refused(node.close_channel(&channel, peer.node_id())));
+	assert!(refused(node.force_close_channel(&channel, peer.node_id(), None)));
+	assert!(refused(node.update_channel_config(
+		&channel,
+		peer.node_id(),
+		ChannelConfig::default()
+	)));
+	assert!(refused(node.event_handled()));
+	assert!(refused(node.splice_in(&channel, peer.node_id(), 1_000)));
+	let address = peer.onchain_payment().new_address().unwrap();
+	assert!(refused(node.splice_out(&channel, peer.node_id(), &address, 1_000)));
+	let preimage = PaymentPreimage([1; 32]);
+	let hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+	assert!(refused(node.bolt11_payment().claim_for_hash(hash, 1_000, preimage)));
+	assert!(refused(node.bolt11_payment().fail_for_hash(hash)));
+
 	assert!(matches!(node.start(), Err(NodeError::PersistenceFailed)));
 	assert!(matches!(node.stop(), Err(NodeError::PersistenceFailed)));
 	assert!(matches!(node.start(), Err(NodeError::PersistenceFailed)));
