@@ -258,13 +258,6 @@ impl RuntimeControl {
 		}
 	}
 
-	/// Ends event processing without the final persistence a stop signal would trigger.
-	pub(crate) fn abort_background_processor_task(&self) {
-		if let Some(task) = mutex_lock(&self.background_processor_task).as_ref() {
-			task.abort();
-		}
-	}
-
 	pub(crate) fn cancel_tracked_tasks(&self) {
 		for tasks in [&self.background_tasks, &self.cancellable_background_tasks] {
 			let tasks = mutex_lock(tasks);

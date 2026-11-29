@@ -778,9 +778,12 @@ impl Node {
 			})
 		};
 
+		#[cfg(feature = "uniffi")]
+		let panics_at_build = self.panics_at_build;
+
 		self.runtime.spawn_background_processor_task(
 			async move {
-				process_events_async(
+				let processor = process_events_async(
 					background_persister,
 					|e| background_event_handler.handle_event(e),
 					background_chain_mon,
@@ -795,8 +798,10 @@ impl Node {
 					sleeper,
 					true,
 					|| Some(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap()),
-				)
-				.await
+				);
+				#[cfg(feature = "uniffi")]
+				let processor = panic::end_on_panic(panics_at_build, processor);
+				processor.await
 			},
 			move |e| {
 				handle_background_processor_failure(
@@ -811,12 +816,6 @@ impl Node {
 				);
 			},
 		);
-
-		// A panic during startup reaches the guard before there is a processor to abort.
-		#[cfg(feature = "uniffi")]
-		if panic::count() != self.panics_at_build {
-			self.runtime.abort_background_processor_task();
-		}
 
 		if let Some(liquidity_source) = self.liquidity_source.as_ref() {
 			let mut stop_liquidity_handler = self.stop_sender.subscribe();
@@ -853,8 +852,8 @@ impl Node {
 		self.lifecycle_lock.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Fail-stops this node on the first panic since it was built: no further event processing or
-	/// `ChannelManager` persistence, no background tasks and no peers.
+	/// Fail-stops this node on the first panic since it was built: no background tasks and no peers.
+	/// The background processor ends itself, see [`panic::end_on_panic`].
 	#[cfg(feature = "uniffi")]
 	fn spawn_panic_guard(&self, generation: u64) {
 		let mut panics = panic::subscribe();
@@ -871,11 +870,10 @@ impl Node {
 				Ok(panics) => panics.last.clone(),
 				Err(_) => return,
 			};
-			// A stop in progress owns the shutdown and still has to wait for the processor.
+			// A stop in progress owns the shutdown.
 			if generation != current_generation.load(Ordering::Acquire) {
 				return;
 			}
-			runtime.abort_background_processor_task();
 			handle_background_processor_failure(
 				&lightning::io::Error::new(lightning::io::ErrorKind::Other, message),
 				&logger,
@@ -965,27 +963,19 @@ impl Node {
 		self.chain_source.stop();
 		log_debug!(self.logger, "Stopped chain sources.");
 
-		// Stop the background processor. After a panic it is aborted instead, as the stop signal would
-		// have it persist state the panic may have left half updated.
+		// Stop the background processor. After a panic it has ended itself and nothing listens.
 		#[cfg(feature = "uniffi")]
 		let panicked = panic::count() != self.panics_at_build;
 		#[cfg(not(feature = "uniffi"))]
 		let panicked = false;
-		if panicked {
-			self.runtime.abort_background_processor_task();
-		} else {
-			self.background_processor_stop_sender
-				.send(())
-				.map(|_| {
-					log_trace!(self.logger, "Sent shutdown signal to background processor.");
-				})
-				.unwrap_or_else(|e| {
-					log_error!(
-						self.logger,
-						"Failed to send shutdown signal. This should never happen: {}",
-						e
-					);
-				});
+		match self.background_processor_stop_sender.send(()) {
+			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background processor."),
+			Err(_) if panicked => {},
+			Err(e) => log_error!(
+				self.logger,
+				"Failed to send shutdown signal. This should never happen: {}",
+				e
+			),
 		}
 
 		// Finally, wait until background processing stopped, at least until a timeout is reached.
@@ -1006,7 +996,7 @@ impl Node {
 				log_error!(self.logger, "Failed to process events during shutdown: {}", e);
 				Err(Error::PersistenceFailed)
 			},
-			Ok(()) if background_processor_failed => Err(Error::PersistenceFailed),
+			Ok(()) if background_processor_failed || panicked => Err(Error::PersistenceFailed),
 			Ok(()) => Ok(()),
 		}
 	}
