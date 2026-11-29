@@ -1845,6 +1845,11 @@ fn build_with_store_internal(
 	channel_data_migration: Option<&ChannelDataMigration>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
+	#[cfg(feature = "uniffi")]
+	let panics_at_build = {
+		crate::panic::install_hook();
+		crate::panic::count()
+	};
 
 	if let Err(err) = may_announce_channel(&config) {
 		if config.announcement_addresses.is_some() {
@@ -2726,6 +2731,8 @@ fn build_with_store_internal(
 		is_running,
 		background_processor_failed: Arc::new(AtomicBool::new(false)),
 		background_processor_generation: Arc::new(AtomicU64::new(0)),
+		#[cfg(feature = "uniffi")]
+		panics_at_build,
 		node_metrics,
 		om_mailbox,
 		async_payments_role,

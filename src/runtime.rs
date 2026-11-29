@@ -94,9 +94,9 @@ impl Runtime {
 	///
 	/// Work that is still running after `drain_timeout` (a task blocked inside `block_in_place`,
 	/// e.g. a stuck VSS write) would poll timers on a shut-down runtime as soon as it resumes, and
-	/// Tokio's timer then panics, which aborts mobile builds. In that case a reaper thread takes
-	/// the runtime and shuts it down only once that work has finished, so this returns without
-	/// waiting for it.
+	/// Tokio's timer then panics, which stops every node in a mobile build. In that case a reaper
+	/// thread takes the runtime and shuts it down only once that work has finished, so this returns
+	/// without waiting for it.
 	fn shutdown(&mut self, drain_timeout: Duration) {
 		self.control.cancel_all_tasks();
 		self.control.detach_live_work();
