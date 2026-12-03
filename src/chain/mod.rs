@@ -647,6 +647,23 @@ mod sync_tests {
 		report(vec![account]).await;
 		assert!(node.chain_source.last_pass_synced(&[account]).await);
 		assert!(!node.chain_source.last_pass_synced(&[account, other]).await);
+
+		// A call that only joined a pass leaves the record of the pass that ran.
+		let joined = node
+			.chain_source
+			.report_pass(
+				WalletSyncOutcome::failed(Error::WalletOperationFailed),
+				None,
+				&node.wallet,
+				Some(&node.event_queue),
+				None,
+				None,
+				None,
+				OnchainSyncScope::Additional,
+			)
+			.await;
+		assert_eq!(joined, Err(Error::WalletOperationFailed));
+		assert!(node.chain_source.last_pass_synced(&[account]).await);
 	}
 
 	#[test]
@@ -1486,6 +1503,7 @@ impl ChainSource {
 		channel_manager: Option<&Arc<ChannelManager>>, chain_monitor: Option<&Arc<ChainMonitor>>,
 		config: Option<&Arc<Config>>, scope: OnchainSyncScope,
 	) -> Result<(), Error> {
+		let synced_accounts = outcome.synced_accounts.clone();
 		let result = self
 			.emit_pass_events(
 				outcome,
@@ -1498,6 +1516,10 @@ impl ChainSource {
 			)
 			.await;
 		if let Some(pass) = pass {
+			// Only a pass that ran records what it synced; a call that joined one does not.
+			if scope == OnchainSyncScope::Additional {
+				self.sync_events.lock().await.additional_pass_synced = synced_accounts;
+			}
 			pass.finish(result.clone());
 		}
 		result
@@ -1526,9 +1548,6 @@ impl ChainSource {
 			return Ok(());
 		}
 		let mut events_state = self.sync_events.lock().await;
-		if scope == OnchainSyncScope::Additional {
-			events_state.additional_pass_synced = synced_accounts.clone();
-		}
 
 		// Process wallet events if event queue is provided
 		if let Some(event_queue) = event_queue {

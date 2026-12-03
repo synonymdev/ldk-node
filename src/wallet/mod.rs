@@ -314,7 +314,6 @@ impl Wallet {
 		self.inner.lock().unwrap().transaction_confirmations()
 	}
 
-	/// The oldest tip among the primary wallet (`primary`) or among the additional wallets.
 	/// The lowest chain tip among `accounts`' wallets.
 	pub(crate) fn tip_height_of(&self, accounts: &[OnchainWalletAccount]) -> Option<u32> {
 		self.inner
