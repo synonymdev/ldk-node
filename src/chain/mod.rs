@@ -98,6 +98,8 @@ impl EmittedTxEvents {
 #[derive(Default)]
 struct SyncEventsState {
 	emitted_tx_events: EmittedTxEvents,
+	// The additional wallets the last additional pass synced.
+	additional_pass_synced: Vec<OnchainWalletAccount>,
 }
 
 // Fails a pass's waiters when the pass is dropped before it finishes (e.g. cancelled while the
@@ -545,7 +547,10 @@ mod sync_tests {
 		builder.set_log_facade_logger();
 		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
 		let node = builder.build_with_store(store).unwrap();
-		assert_eq!(node.wallet.scope_tip_height(false), None);
+		let primary = node.wallet.primary_account();
+		let derived =
+			OnchainWalletAccount { address_type: AddressType::NativeSegwit, account_index: 1 };
+		assert_eq!(node.wallet.tip_height_of(&[derived]), None);
 		let xpub = node.export_onchain_wallet_account_xpub(AddressType::NativeSegwit, 1).unwrap();
 		node.add_onchain_wallet_account(AddressType::NativeSegwit, 1, xpub).unwrap();
 
@@ -555,8 +560,10 @@ mod sync_tests {
 			.unwrap();
 		node.wallet.apply_update(BdkUpdate { chain: Some(tip), ..Default::default() }).unwrap();
 
-		assert_eq!(node.wallet.scope_tip_height(true), Some(10));
-		assert_eq!(node.wallet.scope_tip_height(false), Some(genesis.height));
+		// A wallet the pass did not sync, such as one registered mid-pass, does not lower it.
+		assert_eq!(node.wallet.tip_height_of(&[primary]), Some(10));
+		assert_eq!(node.wallet.tip_height_of(&[derived]), Some(genesis.height));
+		assert_eq!(node.wallet.tip_height_of(&[primary, derived]), Some(genesis.height));
 	}
 
 	fn test_node() -> crate::Node {
@@ -633,6 +640,13 @@ mod sync_tests {
 		// A pass whose wallets were all removed reports no sync.
 		report(Vec::new()).await;
 		assert!(node.event_queue.next_event().is_none());
+
+		// A call that joined that pass runs another for a wallet the pass did not sync.
+		let other =
+			OnchainWalletAccount { address_type: AddressType::NativeSegwit, account_index: 2 };
+		report(vec![account]).await;
+		assert!(node.chain_source.last_pass_synced(&[account]).await);
+		assert!(!node.chain_source.last_pass_synced(&[account, other]).await);
 	}
 
 	#[test]
@@ -704,14 +718,14 @@ mod sync_tests {
 
 async fn emit_onchain_sync_completed<L2: Deref>(
 	wallet: &Wallet, event_queue: &EventQueue<L2>, sync_type: SyncType,
+	synced_accounts: &[OnchainWalletAccount],
 ) -> Result<(), Error>
 where
 	L2::Target: LdkLogger,
 {
 	// The height of the wallets this pass synced, not of the others, which sync apart.
-	let synced_block_height = wallet
-		.scope_tip_height(sync_type == SyncType::OnchainWallet)
-		.unwrap_or_else(|| wallet.current_best_block().height);
+	let synced_block_height =
+		wallet.tip_height_of(synced_accounts).unwrap_or_else(|| wallet.current_best_block().height);
 	event_queue.add_event(Event::SyncCompleted { sync_type, synced_block_height }).await
 }
 
@@ -1418,44 +1432,50 @@ impl ChainSource {
 	) -> Result<(), Error> {
 		let wallet = self.onchain_wallet.lock().unwrap().clone();
 		let wallet = wallet.ok_or(Error::WalletOperationFailed)?;
+		// A call that joins a pass in flight may have registered additional wallets that pass did
+		// not read, so it runs another pass for them.
+		let wanted = match scope {
+			OnchainSyncScope::Primary => Vec::new(),
+			OnchainSyncScope::Additional => wallet.additional_wallet_accounts(),
+		};
 
-		match &self.kind {
-			ChainSourceKind::Esplora(esplora_chain_source) => {
-				let (outcome, pass) =
-					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
-				self.report_pass(
-					outcome,
-					pass,
-					&wallet,
-					event_queue,
-					channel_manager,
-					chain_monitor,
-					config,
-					scope,
-				)
-				.await
-			},
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				let (outcome, pass) =
-					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
-				self.report_pass(
-					outcome,
-					pass,
-					&wallet,
-					event_queue,
-					channel_manager,
-					chain_monitor,
-					config,
-					scope,
-				)
-				.await
-			},
-			ChainSourceKind::Bitcoind { .. } => {
-				// In BitcoindRpc mode we sync lightning and onchain wallet in one go via
-				// `ChainPoller`. So nothing to do here.
-				unreachable!("Onchain wallet will be synced via chain polling")
-			},
+		for _ in 0..2 {
+			let (outcome, pass) = match &self.kind {
+				ChainSourceKind::Esplora(esplora_chain_source) => {
+					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await
+				},
+				ChainSourceKind::Electrum(electrum_chain_source) => {
+					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await
+				},
+				ChainSourceKind::Bitcoind { .. } => {
+					// In BitcoindRpc mode we sync lightning and onchain wallet in one go via
+					// `ChainPoller`. So nothing to do here.
+					unreachable!("Onchain wallet will be synced via chain polling")
+				},
+			};
+			let waited = outcome.waited;
+			self.report_pass(
+				outcome,
+				pass,
+				&wallet,
+				event_queue,
+				channel_manager,
+				chain_monitor,
+				config,
+				scope,
+			)
+			.await?;
+			if !waited || self.last_pass_synced(&wanted).await {
+				return Ok(());
+			}
 		}
+		Ok(())
+	}
+
+	// Whether the last additional pass synced every one of `accounts`.
+	async fn last_pass_synced(&self, accounts: &[OnchainWalletAccount]) -> bool {
+		let events_state = self.sync_events.lock().await;
+		accounts.iter().all(|account| events_state.additional_pass_synced.contains(account))
 	}
 
 	// Reports a pass's events, then finishes the pass, so a call that waited on it returns only
@@ -1506,6 +1526,9 @@ impl ChainSource {
 			return Ok(());
 		}
 		let mut events_state = self.sync_events.lock().await;
+		if scope == OnchainSyncScope::Additional {
+			events_state.additional_pass_synced = synced_accounts.clone();
+		}
 
 		// Process wallet events if event queue is provided
 		if let Some(event_queue) = event_queue {
@@ -1541,7 +1564,12 @@ impl ChainSource {
 				},
 			};
 			if let Some(sync_type) = sync_type {
-				emit_onchain_sync_completed(&wallet, event_queue, sync_type).await?;
+				let primary = [wallet.primary_account()];
+				let accounts = match scope {
+					OnchainSyncScope::Primary => &primary[..],
+					OnchainSyncScope::Additional => &synced_accounts[..],
+				};
+				emit_onchain_sync_completed(&wallet, event_queue, sync_type, accounts).await?;
 			}
 			// Check for balance changes and emit BalanceChanged event if needed
 			if let (Some(cm), Some(chain_mon), Some(cfg)) = (channel_manager, chain_monitor, config)

@@ -315,15 +315,24 @@ impl Wallet {
 	}
 
 	/// The oldest tip among the primary wallet (`primary`) or among the additional wallets.
-	pub(crate) fn scope_tip_height(&self, primary: bool) -> Option<u32> {
-		let locked_wallet = self.inner.lock().unwrap();
-		let primary_key = locked_wallet.primary_key();
-		locked_wallet
+	/// The lowest chain tip among `accounts`' wallets.
+	pub(crate) fn tip_height_of(&self, accounts: &[OnchainWalletAccount]) -> Option<u32> {
+		self.inner
+			.lock()
+			.unwrap()
 			.chain_tips_by_key()
 			.into_iter()
-			.filter(|(key, _, _)| (*key == primary_key) == primary)
+			.filter(|(account, _, _)| accounts.contains(account))
 			.map(|(_, _, height)| height)
 			.min()
+	}
+
+	pub(crate) fn primary_account(&self) -> OnchainWalletAccount {
+		self.inner.lock().unwrap().primary_key()
+	}
+
+	pub(crate) fn additional_wallet_accounts(&self) -> Vec<OnchainWalletAccount> {
+		self.address_type_runtime_config.read().unwrap().additional_wallet_accounts()
 	}
 
 	pub(crate) fn current_best_block(&self) -> BestBlock {
