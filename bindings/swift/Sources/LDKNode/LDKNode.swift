@@ -10539,6 +10539,7 @@ public enum SyncType {
     case onchainWallet
     case lightningWallet
     case feeRateCache
+    case additionalOnchainWallets
 }
 
 #if swift(>=5.8)
@@ -10556,6 +10557,8 @@ public struct FfiConverterTypeSyncType: FfiConverterRustBuffer {
 
         case 3: return .feeRateCache
 
+        case 4: return .additionalOnchainWallets
+
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -10570,6 +10573,9 @@ public struct FfiConverterTypeSyncType: FfiConverterRustBuffer {
 
         case .feeRateCache:
             writeInt(&buf, Int32(3))
+
+        case .additionalOnchainWallets:
+            writeInt(&buf, Int32(4))
         }
     }
 }

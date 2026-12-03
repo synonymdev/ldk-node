@@ -2291,7 +2291,8 @@ enum class SyncType {
 
     ONCHAIN_WALLET,
     LIGHTNING_WALLET,
-    FEE_RATE_CACHE;
+    FEE_RATE_CACHE,
+    ADDITIONAL_ONCHAIN_WALLETS;
     companion object
 }
 

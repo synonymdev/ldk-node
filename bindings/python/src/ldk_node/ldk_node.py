@@ -15561,6 +15561,8 @@ class SyncType(enum.Enum):
 
     FEE_RATE_CACHE = 2
 
+    ADDITIONAL_ONCHAIN_WALLETS = 3
+
 
 
 class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
@@ -15573,6 +15575,8 @@ class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
             return SyncType.LIGHTNING_WALLET
         if variant == 3:
             return SyncType.FEE_RATE_CACHE
+        if variant == 4:
+            return SyncType.ADDITIONAL_ONCHAIN_WALLETS
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -15582,6 +15586,8 @@ class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
         if value == SyncType.LIGHTNING_WALLET:
             return
         if value == SyncType.FEE_RATE_CACHE:
+            return
+        if value == SyncType.ADDITIONAL_ONCHAIN_WALLETS:
             return
         raise ValueError(value)
 
@@ -15593,6 +15599,8 @@ class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
             buf.write_i32(2)
         if value == SyncType.FEE_RATE_CACHE:
             buf.write_i32(3)
+        if value == SyncType.ADDITIONAL_ONCHAIN_WALLETS:
+            buf.write_i32(4)
 
 
 
