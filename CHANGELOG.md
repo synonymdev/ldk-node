@@ -1,4 +1,4 @@
-# 0.7.0-rc.85 (Synonym Fork)
+# 0.7.0-rc.86 (Synonym Fork)
 
 ## Bug Fixes
 
@@ -87,7 +87,7 @@
 
 ## Synonym Fork Additions
 
-- Additional on-chain wallets (monitored address types and derived accounts) sync in the background on their own `additional_wallet_sync_interval_secs` interval, apart from the primary wallet, and over their own Electrum connection, so their sync no longer delays or times out the primary wallet's.
+- Additional on-chain wallets (monitored address types and derived accounts) sync in the background on their own `additional_wallet_sync_interval_secs` interval, apart from the primary wallet, and over their own Electrum connection, so their sync no longer delays or times out the primary wallet's. `SyncCompleted { OnchainWallet }` is emitted only once both the primary and the additional wallets have synced, and once per `sync_wallets()` call.
 - Added `build_with_vss_store_and_lnurl_auth_key_domain`, which signs VSS LNURL-auth for a fixed key domain while calling the auth server on a subdomain of it, so wallets keep their VSS identity when the auth server moves to that subdomain.
 - Accept incoming payments up to the full channel value, instead of 10% of it, on nodes that cannot announce channels (no node alias or listening addresses), for channels opened after the update.
 - Expose the exact prepared transaction fee so applications can validate the approved total before broadcast.

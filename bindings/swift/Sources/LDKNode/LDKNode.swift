@@ -4676,13 +4676,15 @@ public struct BackgroundSyncConfig {
     public var onchainWalletSyncIntervalSecs: UInt64
     public var lightningWalletSyncIntervalSecs: UInt64
     public var feeRateCacheUpdateIntervalSecs: UInt64
+    public var additionalWalletSyncIntervalSecs: UInt64
 
     /// Default memberwise initializers are never public by default, so we
     /// declare one manually.
-    public init(onchainWalletSyncIntervalSecs: UInt64, lightningWalletSyncIntervalSecs: UInt64, feeRateCacheUpdateIntervalSecs: UInt64) {
+    public init(onchainWalletSyncIntervalSecs: UInt64, lightningWalletSyncIntervalSecs: UInt64, feeRateCacheUpdateIntervalSecs: UInt64, additionalWalletSyncIntervalSecs: UInt64 = UInt64(80)) {
         self.onchainWalletSyncIntervalSecs = onchainWalletSyncIntervalSecs
         self.lightningWalletSyncIntervalSecs = lightningWalletSyncIntervalSecs
         self.feeRateCacheUpdateIntervalSecs = feeRateCacheUpdateIntervalSecs
+        self.additionalWalletSyncIntervalSecs = additionalWalletSyncIntervalSecs
     }
 }
 
@@ -4697,6 +4699,9 @@ extension BackgroundSyncConfig: Equatable, Hashable {
         if lhs.feeRateCacheUpdateIntervalSecs != rhs.feeRateCacheUpdateIntervalSecs {
             return false
         }
+        if lhs.additionalWalletSyncIntervalSecs != rhs.additionalWalletSyncIntervalSecs {
+            return false
+        }
         return true
     }
 
@@ -4704,6 +4709,7 @@ extension BackgroundSyncConfig: Equatable, Hashable {
         hasher.combine(onchainWalletSyncIntervalSecs)
         hasher.combine(lightningWalletSyncIntervalSecs)
         hasher.combine(feeRateCacheUpdateIntervalSecs)
+        hasher.combine(additionalWalletSyncIntervalSecs)
     }
 }
 
@@ -4716,7 +4722,8 @@ public struct FfiConverterTypeBackgroundSyncConfig: FfiConverterRustBuffer {
             try BackgroundSyncConfig(
                 onchainWalletSyncIntervalSecs: FfiConverterUInt64.read(from: &buf),
                 lightningWalletSyncIntervalSecs: FfiConverterUInt64.read(from: &buf),
-                feeRateCacheUpdateIntervalSecs: FfiConverterUInt64.read(from: &buf)
+                feeRateCacheUpdateIntervalSecs: FfiConverterUInt64.read(from: &buf),
+                additionalWalletSyncIntervalSecs: FfiConverterUInt64.read(from: &buf)
             )
     }
 
@@ -4724,6 +4731,7 @@ public struct FfiConverterTypeBackgroundSyncConfig: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.onchainWalletSyncIntervalSecs, into: &buf)
         FfiConverterUInt64.write(value.lightningWalletSyncIntervalSecs, into: &buf)
         FfiConverterUInt64.write(value.feeRateCacheUpdateIntervalSecs, into: &buf)
+        FfiConverterUInt64.write(value.additionalWalletSyncIntervalSecs, into: &buf)
     }
 }
 
@@ -7449,13 +7457,15 @@ public struct RuntimeSyncIntervals {
     public var onchainWalletSyncIntervalSecs: UInt64
     public var lightningWalletSyncIntervalSecs: UInt64
     public var feeRateCacheUpdateIntervalSecs: UInt64
+    public var additionalWalletSyncIntervalSecs: UInt64
 
     /// Default memberwise initializers are never public by default, so we
     /// declare one manually.
-    public init(onchainWalletSyncIntervalSecs: UInt64, lightningWalletSyncIntervalSecs: UInt64, feeRateCacheUpdateIntervalSecs: UInt64) {
+    public init(onchainWalletSyncIntervalSecs: UInt64, lightningWalletSyncIntervalSecs: UInt64, feeRateCacheUpdateIntervalSecs: UInt64, additionalWalletSyncIntervalSecs: UInt64 = UInt64(80)) {
         self.onchainWalletSyncIntervalSecs = onchainWalletSyncIntervalSecs
         self.lightningWalletSyncIntervalSecs = lightningWalletSyncIntervalSecs
         self.feeRateCacheUpdateIntervalSecs = feeRateCacheUpdateIntervalSecs
+        self.additionalWalletSyncIntervalSecs = additionalWalletSyncIntervalSecs
     }
 }
 
@@ -7470,6 +7480,9 @@ extension RuntimeSyncIntervals: Equatable, Hashable {
         if lhs.feeRateCacheUpdateIntervalSecs != rhs.feeRateCacheUpdateIntervalSecs {
             return false
         }
+        if lhs.additionalWalletSyncIntervalSecs != rhs.additionalWalletSyncIntervalSecs {
+            return false
+        }
         return true
     }
 
@@ -7477,6 +7490,7 @@ extension RuntimeSyncIntervals: Equatable, Hashable {
         hasher.combine(onchainWalletSyncIntervalSecs)
         hasher.combine(lightningWalletSyncIntervalSecs)
         hasher.combine(feeRateCacheUpdateIntervalSecs)
+        hasher.combine(additionalWalletSyncIntervalSecs)
     }
 }
 
@@ -7489,7 +7503,8 @@ public struct FfiConverterTypeRuntimeSyncIntervals: FfiConverterRustBuffer {
             try RuntimeSyncIntervals(
                 onchainWalletSyncIntervalSecs: FfiConverterUInt64.read(from: &buf),
                 lightningWalletSyncIntervalSecs: FfiConverterUInt64.read(from: &buf),
-                feeRateCacheUpdateIntervalSecs: FfiConverterUInt64.read(from: &buf)
+                feeRateCacheUpdateIntervalSecs: FfiConverterUInt64.read(from: &buf),
+                additionalWalletSyncIntervalSecs: FfiConverterUInt64.read(from: &buf)
             )
     }
 
@@ -7497,6 +7512,7 @@ public struct FfiConverterTypeRuntimeSyncIntervals: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.onchainWalletSyncIntervalSecs, into: &buf)
         FfiConverterUInt64.write(value.lightningWalletSyncIntervalSecs, into: &buf)
         FfiConverterUInt64.write(value.feeRateCacheUpdateIntervalSecs, into: &buf)
+        FfiConverterUInt64.write(value.additionalWalletSyncIntervalSecs, into: &buf)
     }
 }
 
