@@ -122,6 +122,35 @@ impl SyncEventsState {
 	}
 }
 
+// Fails a pass's waiters when the pass is dropped before it finishes (e.g. cancelled while the
+// node stops), so the next pass starts instead of waiting on a result that never comes.
+pub(super) struct WalletSyncGuard<'a> {
+	status: &'a Mutex<WalletSyncStatus>,
+	finished: bool,
+}
+
+impl<'a> WalletSyncGuard<'a> {
+	pub(super) fn new(status: &'a Mutex<WalletSyncStatus>) -> Self {
+		Self { status, finished: false }
+	}
+
+	pub(super) fn finish(mut self, result: Result<(), Error>) {
+		self.finished = true;
+		self.status.lock().unwrap().propagate_result_to_subscribers(result);
+	}
+}
+
+impl Drop for WalletSyncGuard<'_> {
+	fn drop(&mut self) {
+		if !self.finished {
+			self.status
+				.lock()
+				.unwrap()
+				.propagate_result_to_subscribers(Err(Error::WalletOperationFailed));
+		}
+	}
+}
+
 pub(crate) enum WalletSyncStatus {
 	Completed,
 	InProgress { subscribers: tokio::sync::broadcast::Sender<Result<(), Error>> },
@@ -485,6 +514,18 @@ mod sync_tests {
 		assert_eq!(outcome.error, Some(Error::WalletOperationTimeout));
 		assert_eq!(node.wallet.current_best_block().height, 1);
 		assert!(node.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some());
+	}
+
+	#[test]
+	fn dropped_sync_pass_fails_its_waiters() {
+		let status = Mutex::new(WalletSyncStatus::Completed);
+		assert!(status.lock().unwrap().register_or_subscribe_pending_sync().is_none());
+		let guard = WalletSyncGuard::new(&status);
+		let mut waiter = status.lock().unwrap().register_or_subscribe_pending_sync().unwrap();
+		drop(guard);
+		assert_eq!(waiter.try_recv().unwrap(), Err(Error::WalletOperationFailed));
+		// The next pass starts instead of waiting.
+		assert!(status.lock().unwrap().register_or_subscribe_pending_sync().is_none());
 	}
 
 	#[test]

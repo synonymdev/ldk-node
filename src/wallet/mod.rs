@@ -1102,6 +1102,15 @@ impl Wallet {
 				let (payment_status, confirmation_status) =
 					if let Some(anchor) = transaction_confirmations.get(&txid).copied() {
 						let confirmation_height = anchor.block_id.height;
+						// Depth on the wallets tracking the transaction: the others may sync on
+						// a longer interval, and their older tip must not hold its payment back.
+						let cur_height = locked_wallet
+							.wallets()
+							.values()
+							.filter(|wallet| wallet.get_tx(txid).is_some())
+							.map(|wallet| wallet.latest_checkpoint().height())
+							.min()
+							.unwrap_or(cur_height);
 						let payment_status =
 							if cur_height >= confirmation_height + ANTI_REORG_DELAY - 1 {
 								PaymentStatus::Succeeded

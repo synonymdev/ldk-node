@@ -141,15 +141,12 @@ impl EsploraChainSource {
 			}
 		}
 
+		let sync_guard = super::WalletSyncGuard::new(self.wallet_sync_status(scope));
 		let outcome = self
 			.sync_onchain_wallet_inner(onchain_wallet, scope)
 			.await
 			.unwrap_or_else(super::WalletSyncOutcome::failed);
-
-		self.wallet_sync_status(scope)
-			.lock()
-			.unwrap()
-			.propagate_result_to_subscribers(outcome.result());
+		sync_guard.finish(outcome.result());
 
 		outcome
 	}

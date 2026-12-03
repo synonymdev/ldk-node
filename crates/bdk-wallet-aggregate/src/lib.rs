@@ -382,16 +382,17 @@ where
 	}
 
 	/// Aggregated sent and received amounts for a transaction across all wallets.
+	///
+	/// Counts every wallet whose outputs the transaction pays or spends, including one that has
+	/// not synced the transaction yet, so the amount is complete while wallets sync apart.
 	pub fn sent_and_received(&self, txid: Txid) -> Option<(u64, u64)> {
 		let tx = self.find_tx(txid)?;
 		let mut total_sent = 0u64;
 		let mut total_received = 0u64;
 		for wallet in self.wallets.values() {
-			if wallet.get_tx(txid).is_some() {
-				let (sent, received) = wallet.sent_and_received(&tx);
-				total_sent += sent.to_sat();
-				total_received += received.to_sat();
-			}
+			let (sent, received) = wallet.sent_and_received(&tx);
+			total_sent += sent.to_sat();
+			total_received += received.to_sat();
 		}
 		Some((total_sent, total_received))
 	}
