@@ -211,6 +211,12 @@ fn additional_wallet_sync_timeout(
 	}
 }
 
+/// The additional wallets share one connection, which the server answers in order, so each gets
+/// the deadline of the whole pass: every wallet's own deadline added up.
+fn additional_pass_timeout(wallet_timeouts: impl Iterator<Item = Duration>) -> Duration {
+	wallet_timeouts.fold(Duration::ZERO, Duration::saturating_add)
+}
+
 pub(super) struct ElectrumChainSource {
 	server_url: String,
 	pub(super) sync_config: ElectrumSyncConfig,
@@ -287,7 +293,7 @@ impl ElectrumChainSource {
 
 	pub(crate) async fn sync_onchain_wallet(
 		&self, onchain_wallet: Arc<Wallet>, scope: OnchainSyncScope,
-	) -> super::WalletSyncOutcome {
+	) -> (super::WalletSyncOutcome, Option<super::WalletSyncGuard<'_>>) {
 		let receiver_res = {
 			let mut status_lock = self.wallet_sync_status(scope).lock().unwrap();
 			status_lock.register_or_subscribe_pending_sync()
@@ -295,12 +301,12 @@ impl ElectrumChainSource {
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				Ok(Ok(())) => return super::WalletSyncOutcome::waited(),
-				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
+				Ok(Ok(())) => return (super::WalletSyncOutcome::waited(), None),
+				Ok(Err(e)) => return (super::WalletSyncOutcome::failed(e), None),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
 					log_error!(self.logger, "Failed to receive wallet sync result: {:?}", e);
-					return super::WalletSyncOutcome::failed(Error::WalletOperationFailed);
+					return (super::WalletSyncOutcome::failed(Error::WalletOperationFailed), None);
 				},
 			}
 		}
@@ -310,9 +316,8 @@ impl ElectrumChainSource {
 			.sync_onchain_wallet_inner(onchain_wallet, scope)
 			.await
 			.unwrap_or_else(super::WalletSyncOutcome::failed);
-		sync_guard.finish(outcome.result());
-
-		outcome
+		// The caller finishes the pass once it has reported the pass's events.
+		(outcome, Some(sync_guard))
 	}
 
 	async fn sync_onchain_wallet_inner(
@@ -417,15 +422,10 @@ impl ElectrumChainSource {
 			}
 		}
 
-		// The additional wallets share one connection, which the server answers in order, so each
-		// gets the deadline of the whole pass: the base timeout plus every wallet's request share.
-		let base_timeout = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
 		let pass_timeout =
-			additional_sync_requests.iter().fold(base_timeout, |total, (account, req)| {
-				let timeout =
-					additional_wallet_sync_timeout(*account, req, additional_full_scan_settings);
-				total.saturating_add(timeout.saturating_sub(base_timeout))
-			});
+			additional_pass_timeout(additional_sync_requests.iter().map(|(account, req)| {
+				additional_wallet_sync_timeout(*account, req, additional_full_scan_settings)
+			}));
 
 		for (wallet_account, sync_req) in additional_sync_requests {
 			let client = Arc::clone(&electrum_client);
@@ -2217,6 +2217,38 @@ mod tests {
 
 		assert_eq!(additional_wallet_incremental_batch_size(0, settings), 5);
 		assert_eq!(additional_wallet_incremental_batch_size(1, settings), 100);
+	}
+
+	#[test]
+	fn additional_pass_gets_every_wallets_deadline() {
+		let settings = FullScanSettings { stop_gap: 20, batch_size: 5 };
+		let account = |account_index| crate::config::OnchainWalletAccount {
+			address_type: crate::config::AddressType::NativeSegwit,
+			account_index,
+		};
+		let incremental =
+			|| super::super::WalletSyncRequest::Incremental(BdkSyncRequest::builder().build());
+		let full_scan = super::super::WalletSyncRequest::FullScan(
+			BdkFullScanRequest::builder()
+				.spks_for_keychain(BdkKeyChainKind::External, Vec::new())
+				.spks_for_keychain(BdkKeyChainKind::Internal, Vec::new())
+				.build(),
+		);
+		let base = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
+
+		assert_eq!(additional_wallet_sync_timeout(account(0), &incremental(), settings), base);
+		assert_eq!(additional_wallet_sync_timeout(account(1), &incremental(), settings), base);
+		assert_eq!(
+			additional_wallet_sync_timeout(account(1), &full_scan, settings),
+			Duration::from_secs(28)
+		);
+		// Two monitored wallets and one derived wallet scanning in full, served in turn.
+		let timeouts = [
+			additional_wallet_sync_timeout(account(0), &incremental(), settings),
+			additional_wallet_sync_timeout(account(0), &incremental(), settings),
+			additional_wallet_sync_timeout(account(1), &full_scan, settings),
+		];
+		assert_eq!(additional_pass_timeout(timeouts.into_iter()), Duration::from_secs(68));
 	}
 
 	#[test]

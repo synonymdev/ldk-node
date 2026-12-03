@@ -122,7 +122,7 @@ impl EsploraChainSource {
 
 	pub(super) async fn sync_onchain_wallet(
 		&self, onchain_wallet: Arc<Wallet>, scope: OnchainSyncScope,
-	) -> super::WalletSyncOutcome {
+	) -> (super::WalletSyncOutcome, Option<super::WalletSyncGuard<'_>>) {
 		let receiver_res = {
 			let mut status_lock = self.wallet_sync_status(scope).lock().unwrap();
 			status_lock.register_or_subscribe_pending_sync()
@@ -130,12 +130,12 @@ impl EsploraChainSource {
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				Ok(Ok(())) => return super::WalletSyncOutcome::waited(),
-				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
+				Ok(Ok(())) => return (super::WalletSyncOutcome::waited(), None),
+				Ok(Err(e)) => return (super::WalletSyncOutcome::failed(e), None),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
 					log_error!(self.logger, "Failed to receive wallet sync result: {:?}", e);
-					return super::WalletSyncOutcome::failed(Error::WalletOperationFailed);
+					return (super::WalletSyncOutcome::failed(Error::WalletOperationFailed), None);
 				},
 			}
 		}
@@ -145,9 +145,8 @@ impl EsploraChainSource {
 			.sync_onchain_wallet_inner(onchain_wallet, scope)
 			.await
 			.unwrap_or_else(super::WalletSyncOutcome::failed);
-		sync_guard.finish(outcome.result());
-
-		outcome
+		// The caller finishes the pass once it has reported the pass's events.
+		(outcome, Some(sync_guard))
 	}
 
 	async fn sync_onchain_wallet_inner(

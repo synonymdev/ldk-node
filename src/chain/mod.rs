@@ -282,7 +282,7 @@ pub(super) fn collect_additional_sync_requests(
 	additional_accounts
 		.iter()
 		.copied()
-		.map(|wallet_account| {
+		.filter_map(|wallet_account| {
 			let do_incremental =
 				should_use_incremental_sync(wallet_account, onchain_wallet, node_metrics);
 			let request = if do_incremental {
@@ -294,10 +294,20 @@ pub(super) fn collect_additional_sync_requests(
 					.get_wallet_full_scan_request(wallet_account)
 					.map(WalletSyncRequest::FullScan)
 			};
-			request.map(|request| (wallet_account, request)).map_err(|e| {
-				log_warn!(logger, "Failed to build sync request for {:?}: {}", wallet_account, e);
-				Error::WalletOperationFailed
-			})
+			match request {
+				Ok(request) => Some(Ok((wallet_account, request))),
+				// Removed since the pass read its accounts: nothing to sync.
+				Err(bdk_wallet_aggregate::Error::WalletNotFound) => None,
+				Err(e) => {
+					log_warn!(
+						logger,
+						"Failed to build sync request for {:?}: {}",
+						wallet_account,
+						e
+					);
+					Some(Err(Error::WalletOperationFailed))
+				},
+			}
 		})
 		.collect()
 }
@@ -547,6 +557,82 @@ mod sync_tests {
 
 		assert_eq!(node.wallet.scope_tip_height(true), Some(10));
 		assert_eq!(node.wallet.scope_tip_height(false), Some(genesis.height));
+	}
+
+	fn test_node() -> crate::Node {
+		let mut config = Config::default();
+		config.network = Network::Regtest;
+		let mut builder = NodeBuilder::from_config(config);
+		builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+		builder.set_entropy_seed_bytes([42u8; 64]);
+		builder.set_log_facade_logger();
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		builder.build_with_store(store).unwrap()
+	}
+
+	#[test]
+	fn sync_requests_skip_wallets_removed_mid_pass() {
+		let node = test_node();
+		let account =
+			OnchainWalletAccount { address_type: AddressType::NativeSegwit, account_index: 1 };
+		let xpub = node.export_onchain_wallet_account_xpub(AddressType::NativeSegwit, 1).unwrap();
+		node.add_onchain_wallet_account(AddressType::NativeSegwit, 1, xpub).unwrap();
+		node.remove_onchain_wallet_account(AddressType::NativeSegwit, 1).unwrap();
+
+		let requests = collect_additional_sync_requests(
+			&[account],
+			&node.wallet,
+			&node.node_metrics,
+			&node.logger,
+		)
+		.unwrap();
+
+		assert!(requests.is_empty());
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn pass_waiters_return_once_its_events_are_queued() {
+		let node = test_node();
+		let account =
+			OnchainWalletAccount { address_type: AddressType::NativeSegwit, account_index: 1 };
+		let report = |synced_accounts: Vec<OnchainWalletAccount>| {
+			let status = Mutex::new(WalletSyncStatus::Completed);
+			assert!(status.lock().unwrap().register_or_subscribe_pending_sync().is_none());
+			let mut waiter = status.lock().unwrap().register_or_subscribe_pending_sync().unwrap();
+			let outcome =
+				WalletSyncOutcome { synced_accounts, ..WalletSyncOutcome::new(Vec::new(), None) };
+			let (node, event_queue) = (&node, Arc::clone(&node.event_queue));
+			async move {
+				let pass = WalletSyncGuard::new(&status);
+				let result = node
+					.chain_source
+					.report_pass(
+						outcome,
+						Some(pass),
+						&node.wallet,
+						Some(&event_queue),
+						None,
+						None,
+						None,
+						OnchainSyncScope::Additional,
+					)
+					.await;
+				assert_eq!(result, Ok(()));
+				assert_eq!(waiter.try_recv().unwrap(), Ok(()));
+			}
+		};
+
+		// The waiter is told only after the pass queued its `SyncCompleted`.
+		report(vec![account]).await;
+		assert!(matches!(
+			node.event_queue.next_event(),
+			Some(Event::SyncCompleted { sync_type: SyncType::AdditionalOnchainWallets, .. })
+		));
+		node.event_queue.event_handled().await.unwrap();
+
+		// A pass whose wallets were all removed reports no sync.
+		report(Vec::new()).await;
+		assert!(node.event_queue.next_event().is_none());
 	}
 
 	#[test]
@@ -1085,10 +1171,22 @@ impl ChainSource {
 					// Simple sync without events (event_queue not set)
 					match &self.kind {
 						ChainSourceKind::Esplora(esplora_chain_source) => {
-							esplora_chain_source.sync_onchain_wallet(wallet, scope).await.result()
+							let (outcome, pass) =
+								esplora_chain_source.sync_onchain_wallet(wallet, scope).await;
+							let result = outcome.result();
+							if let Some(pass) = pass {
+								pass.finish(result.clone());
+							}
+							result
 						},
 						ChainSourceKind::Electrum(electrum_chain_source) => {
-							electrum_chain_source.sync_onchain_wallet(wallet, scope).await.result()
+							let (outcome, pass) =
+								electrum_chain_source.sync_onchain_wallet(wallet, scope).await;
+							let result = outcome.result();
+							if let Some(pass) = pass {
+								pass.finish(result.clone());
+							}
+							result
 						},
 						ChainSourceKind::Bitcoind(_) => {
 							// Bitcoind sync is handled differently
@@ -1323,221 +1421,34 @@ impl ChainSource {
 
 		match &self.kind {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
-				let WalletSyncOutcome {
-					events: wallet_events,
-					evicted_txids,
-					error: sync_error,
-					synced_accounts,
-					skipped,
-					waited,
-				} = esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
-				// The pass it waited on reports the events.
-				if waited {
-					return Ok(());
-				}
-				// No additional wallets: nothing synced, and nothing to report.
-				if skipped {
-					return Ok(());
-				}
-				let mut events_state = self.sync_events.lock().await;
-
-				// Process wallet events if event queue is provided
-				if let Some(event_queue) = event_queue {
-					process_wallet_events(
-						wallet_events,
-						&wallet,
-						event_queue,
-						&self.logger,
-						channel_manager,
-						chain_monitor,
-						&mut events_state.emitted_tx_events,
-					)
-					.await?;
-					// Applied even when another wallet in the pass failed.
-					emit_evicted_transactions(
-						evicted_txids,
-						event_queue,
-						&self.logger,
-						&mut events_state.emitted_tx_events,
-					)
-					.await;
-				}
-
-				if let Some(error) = sync_error {
-					return Err(error);
-				}
-
-				if let Some(event_queue) = event_queue {
-					let sync_type = match scope {
-						OnchainSyncScope::Primary => Some(SyncType::OnchainWallet),
-						OnchainSyncScope::Additional => (!synced_accounts.is_empty())
-							.then_some(SyncType::AdditionalOnchainWallets),
-					};
-					if let Some(sync_type) = sync_type {
-						emit_onchain_sync_completed(&wallet, event_queue, sync_type).await?;
-					}
-					// Check for balance changes and emit BalanceChanged event if needed
-					if let (Some(cm), Some(chain_mon), Some(cfg)) =
-						(channel_manager, chain_monitor, config)
-					{
-						let cur_anchor_reserve_sats =
-							crate::total_anchor_channels_reserve_sats(cm, cfg);
-						let (total_onchain_balance_sats, spendable_onchain_balance_sats) =
-							wallet.get_balances(cur_anchor_reserve_sats).unwrap_or((0, 0));
-
-						let mut total_lightning_balance_sats = 0;
-						for channel_id in chain_mon.list_monitors() {
-							if let Ok(monitor) = chain_mon.get_monitor(channel_id) {
-								for ldk_balance in monitor.get_claimable_balances() {
-									total_lightning_balance_sats +=
-										ldk_balance.claimable_amount_satoshis();
-								}
-							}
-						}
-
-						let balance_details = crate::BalanceDetails {
-							total_onchain_balance_sats,
-							spendable_onchain_balance_sats,
-							total_anchor_channels_reserve_sats: std::cmp::min(
-								cur_anchor_reserve_sats,
-								total_onchain_balance_sats,
-							),
-							total_lightning_balance_sats,
-							lightning_balances: Vec::new(),
-							pending_balances_from_channel_closures: Vec::new(),
-						};
-
-						let node_metrics = match &self.kind {
-							ChainSourceKind::Esplora(es) => Arc::clone(&es.node_metrics),
-							ChainSourceKind::Electrum(el) => Arc::clone(&el.node_metrics),
-							ChainSourceKind::Bitcoind(bd) => Arc::clone(&bd.node_metrics),
-						};
-						let kv_store = match &self.kind {
-							ChainSourceKind::Esplora(es) => Arc::clone(&es.kv_store),
-							ChainSourceKind::Electrum(el) => Arc::clone(&el.kv_store),
-							ChainSourceKind::Bitcoind(bd) => Arc::clone(&bd.kv_store),
-						};
-
-						check_and_emit_balance_update(
-							&node_metrics,
-							&balance_details,
-							event_queue,
-							&kv_store,
-							&self.logger,
-						)
-						.await?;
-					}
-				}
-				Ok(())
+				let (outcome, pass) =
+					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
+				self.report_pass(
+					outcome,
+					pass,
+					&wallet,
+					event_queue,
+					channel_manager,
+					chain_monitor,
+					config,
+					scope,
+				)
+				.await
 			},
 			ChainSourceKind::Electrum(electrum_chain_source) => {
-				let WalletSyncOutcome {
-					events: wallet_events,
-					evicted_txids,
-					error: sync_error,
-					synced_accounts,
-					skipped,
-					waited,
-				} = electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
-				// The pass it waited on reports the events.
-				if waited {
-					return Ok(());
-				}
-				// No additional wallets: nothing synced, and nothing to report.
-				if skipped {
-					return Ok(());
-				}
-				let mut events_state = self.sync_events.lock().await;
-
-				// Process wallet events if event queue is provided
-				if let Some(event_queue) = event_queue {
-					process_wallet_events(
-						wallet_events,
-						&wallet,
-						event_queue,
-						&self.logger,
-						channel_manager,
-						chain_monitor,
-						&mut events_state.emitted_tx_events,
-					)
-					.await?;
-					// Applied even when another wallet in the pass failed.
-					emit_evicted_transactions(
-						evicted_txids,
-						event_queue,
-						&self.logger,
-						&mut events_state.emitted_tx_events,
-					)
-					.await;
-				}
-
-				if let Some(error) = sync_error {
-					return Err(error);
-				}
-
-				if let Some(event_queue) = event_queue {
-					let sync_type = match scope {
-						OnchainSyncScope::Primary => Some(SyncType::OnchainWallet),
-						OnchainSyncScope::Additional => (!synced_accounts.is_empty())
-							.then_some(SyncType::AdditionalOnchainWallets),
-					};
-					if let Some(sync_type) = sync_type {
-						emit_onchain_sync_completed(&wallet, event_queue, sync_type).await?;
-					}
-
-					// Check for balance changes and emit BalanceChanged event if needed
-					if let (Some(cm), Some(chain_mon), Some(cfg)) =
-						(channel_manager, chain_monitor, config)
-					{
-						let cur_anchor_reserve_sats =
-							crate::total_anchor_channels_reserve_sats(cm, cfg);
-						let (total_onchain_balance_sats, spendable_onchain_balance_sats) =
-							wallet.get_balances(cur_anchor_reserve_sats).unwrap_or((0, 0));
-
-						let mut total_lightning_balance_sats = 0;
-						for channel_id in chain_mon.list_monitors() {
-							if let Ok(monitor) = chain_mon.get_monitor(channel_id) {
-								for ldk_balance in monitor.get_claimable_balances() {
-									total_lightning_balance_sats +=
-										ldk_balance.claimable_amount_satoshis();
-								}
-							}
-						}
-
-						let balance_details = crate::BalanceDetails {
-							total_onchain_balance_sats,
-							spendable_onchain_balance_sats,
-							total_anchor_channels_reserve_sats: std::cmp::min(
-								cur_anchor_reserve_sats,
-								total_onchain_balance_sats,
-							),
-							total_lightning_balance_sats,
-							lightning_balances: Vec::new(),
-							pending_balances_from_channel_closures: Vec::new(),
-						};
-
-						let node_metrics = match &self.kind {
-							ChainSourceKind::Esplora(es) => Arc::clone(&es.node_metrics),
-							ChainSourceKind::Electrum(el) => Arc::clone(&el.node_metrics),
-							ChainSourceKind::Bitcoind(bd) => Arc::clone(&bd.node_metrics),
-						};
-						let kv_store = match &self.kind {
-							ChainSourceKind::Esplora(es) => Arc::clone(&es.kv_store),
-							ChainSourceKind::Electrum(el) => Arc::clone(&el.kv_store),
-							ChainSourceKind::Bitcoind(bd) => Arc::clone(&bd.kv_store),
-						};
-
-						check_and_emit_balance_update(
-							&node_metrics,
-							&balance_details,
-							event_queue,
-							&kv_store,
-							&self.logger,
-						)
-						.await?;
-					}
-				}
-				Ok(())
+				let (outcome, pass) =
+					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
+				self.report_pass(
+					outcome,
+					pass,
+					&wallet,
+					event_queue,
+					channel_manager,
+					chain_monitor,
+					config,
+					scope,
+				)
+				.await
 			},
 			ChainSourceKind::Bitcoind { .. } => {
 				// In BitcoindRpc mode we sync lightning and onchain wallet in one go via
@@ -1545,6 +1456,143 @@ impl ChainSource {
 				unreachable!("Onchain wallet will be synced via chain polling")
 			},
 		}
+	}
+
+	// Reports a pass's events, then finishes the pass, so a call that waited on it returns only
+	// once its events are queued.
+	async fn report_pass(
+		&self, outcome: WalletSyncOutcome, pass: Option<WalletSyncGuard<'_>>, wallet: &Arc<Wallet>,
+		event_queue: Option<&Arc<EventQueue<Arc<Logger>>>>,
+		channel_manager: Option<&Arc<ChannelManager>>, chain_monitor: Option<&Arc<ChainMonitor>>,
+		config: Option<&Arc<Config>>, scope: OnchainSyncScope,
+	) -> Result<(), Error> {
+		let result = self
+			.emit_pass_events(
+				outcome,
+				wallet,
+				event_queue,
+				channel_manager,
+				chain_monitor,
+				config,
+				scope,
+			)
+			.await;
+		if let Some(pass) = pass {
+			pass.finish(result.clone());
+		}
+		result
+	}
+
+	async fn emit_pass_events(
+		&self, outcome: WalletSyncOutcome, wallet: &Arc<Wallet>,
+		event_queue: Option<&Arc<EventQueue<Arc<Logger>>>>,
+		channel_manager: Option<&Arc<ChannelManager>>, chain_monitor: Option<&Arc<ChainMonitor>>,
+		config: Option<&Arc<Config>>, scope: OnchainSyncScope,
+	) -> Result<(), Error> {
+		let WalletSyncOutcome {
+			events: wallet_events,
+			evicted_txids,
+			error: sync_error,
+			synced_accounts,
+			skipped,
+			waited,
+		} = outcome;
+		// The pass it waited on reports the events and returned once they were queued.
+		if waited {
+			return Ok(());
+		}
+		// No additional wallets: nothing synced, and nothing to report.
+		if skipped {
+			return Ok(());
+		}
+		let mut events_state = self.sync_events.lock().await;
+
+		// Process wallet events if event queue is provided
+		if let Some(event_queue) = event_queue {
+			process_wallet_events(
+				wallet_events,
+				&wallet,
+				event_queue,
+				&self.logger,
+				channel_manager,
+				chain_monitor,
+				&mut events_state.emitted_tx_events,
+			)
+			.await?;
+			// Applied even when another wallet in the pass failed.
+			emit_evicted_transactions(
+				evicted_txids,
+				event_queue,
+				&self.logger,
+				&mut events_state.emitted_tx_events,
+			)
+			.await;
+		}
+
+		if let Some(error) = sync_error {
+			return Err(error);
+		}
+
+		if let Some(event_queue) = event_queue {
+			let sync_type = match scope {
+				OnchainSyncScope::Primary => Some(SyncType::OnchainWallet),
+				OnchainSyncScope::Additional => {
+					(!synced_accounts.is_empty()).then_some(SyncType::AdditionalOnchainWallets)
+				},
+			};
+			if let Some(sync_type) = sync_type {
+				emit_onchain_sync_completed(&wallet, event_queue, sync_type).await?;
+			}
+			// Check for balance changes and emit BalanceChanged event if needed
+			if let (Some(cm), Some(chain_mon), Some(cfg)) = (channel_manager, chain_monitor, config)
+			{
+				let cur_anchor_reserve_sats = crate::total_anchor_channels_reserve_sats(cm, cfg);
+				let (total_onchain_balance_sats, spendable_onchain_balance_sats) =
+					wallet.get_balances(cur_anchor_reserve_sats).unwrap_or((0, 0));
+
+				let mut total_lightning_balance_sats = 0;
+				for channel_id in chain_mon.list_monitors() {
+					if let Ok(monitor) = chain_mon.get_monitor(channel_id) {
+						for ldk_balance in monitor.get_claimable_balances() {
+							total_lightning_balance_sats += ldk_balance.claimable_amount_satoshis();
+						}
+					}
+				}
+
+				let balance_details = crate::BalanceDetails {
+					total_onchain_balance_sats,
+					spendable_onchain_balance_sats,
+					total_anchor_channels_reserve_sats: std::cmp::min(
+						cur_anchor_reserve_sats,
+						total_onchain_balance_sats,
+					),
+					total_lightning_balance_sats,
+					lightning_balances: Vec::new(),
+					pending_balances_from_channel_closures: Vec::new(),
+				};
+
+				let node_metrics = match &self.kind {
+					ChainSourceKind::Esplora(es) => Arc::clone(&es.node_metrics),
+					ChainSourceKind::Electrum(el) => Arc::clone(&el.node_metrics),
+					ChainSourceKind::Bitcoind(bd) => Arc::clone(&bd.node_metrics),
+				};
+				let kv_store = match &self.kind {
+					ChainSourceKind::Esplora(es) => Arc::clone(&es.kv_store),
+					ChainSourceKind::Electrum(el) => Arc::clone(&el.kv_store),
+					ChainSourceKind::Bitcoind(bd) => Arc::clone(&bd.kv_store),
+				};
+
+				check_and_emit_balance_update(
+					&node_metrics,
+					&balance_details,
+					event_queue,
+					&kv_store,
+					&self.logger,
+				)
+				.await?;
+			}
+		}
+		Ok(())
 	}
 
 	// Synchronize the Lightning wallet via transaction-based protocols (i.e., Esplora, Electrum,
