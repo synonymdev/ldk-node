@@ -112,6 +112,9 @@ pub(crate) struct ChainSource {
 	onchain_wallet: Arc<Mutex<Option<Arc<Wallet>>>>,
 	event_queue: Arc<Mutex<Option<Arc<EventQueue<Arc<Logger>>>>>>,
 	sync_config_sender: Option<tokio::sync::watch::Sender<BackgroundSyncConfig>>,
+	// Serializes the primary and additional passes' event emission, so `BalanceChanged` compares
+	// against the balance the other pass last reported.
+	sync_events_lock: tokio::sync::Mutex<()>,
 }
 
 enum ChainSourceKind {
@@ -633,6 +636,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender,
+				sync_events_lock: tokio::sync::Mutex::new(()),
 			},
 			None,
 		)
@@ -670,6 +674,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender,
+				sync_events_lock: tokio::sync::Mutex::new(()),
 			},
 			None,
 		)
@@ -702,6 +707,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender: None,
+				sync_events_lock: tokio::sync::Mutex::new(()),
 			},
 			best_block,
 		)
@@ -735,6 +741,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender: None,
+				sync_events_lock: tokio::sync::Mutex::new(()),
 			},
 			best_block,
 		)
@@ -1143,6 +1150,7 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				let WalletSyncOutcome { events: wallet_events, evicted_txids, error: sync_error } =
 					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
+				let _events_guard = self.sync_events_lock.lock().await;
 
 				// Process wallet events if event queue is provided
 				if let Some(event_queue) = event_queue {
@@ -1155,6 +1163,8 @@ impl ChainSource {
 						chain_monitor,
 					)
 					.await?;
+					// Applied even when another wallet in the pass failed.
+					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
 				}
 
 				if let Some(error) = sync_error {
@@ -1162,17 +1172,13 @@ impl ChainSource {
 				}
 
 				if let Some(event_queue) = event_queue {
-					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
-
-					if scope == OnchainSyncScope::Primary {
-						let synced_height = wallet.current_best_block().height;
-						event_queue
-							.add_event(Event::SyncCompleted {
-								sync_type: SyncType::OnchainWallet,
-								synced_block_height: synced_height,
-							})
-							.await?;
-					}
+					let synced_height = wallet.current_best_block().height;
+					event_queue
+						.add_event(Event::SyncCompleted {
+							sync_type: SyncType::OnchainWallet,
+							synced_block_height: synced_height,
+						})
+						.await?;
 					// Check for balance changes and emit BalanceChanged event if needed
 					if let (Some(cm), Some(chain_mon), Some(cfg)) =
 						(channel_manager, chain_monitor, config)
@@ -1230,6 +1236,7 @@ impl ChainSource {
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				let WalletSyncOutcome { events: wallet_events, evicted_txids, error: sync_error } =
 					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
+				let _events_guard = self.sync_events_lock.lock().await;
 
 				// Process wallet events if event queue is provided
 				if let Some(event_queue) = event_queue {
@@ -1242,6 +1249,8 @@ impl ChainSource {
 						chain_monitor,
 					)
 					.await?;
+					// Applied even when another wallet in the pass failed.
+					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
 				}
 
 				if let Some(error) = sync_error {
@@ -1249,17 +1258,13 @@ impl ChainSource {
 				}
 
 				if let Some(event_queue) = event_queue {
-					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
-
-					if scope == OnchainSyncScope::Primary {
-						let synced_height = wallet.current_best_block().height;
-						event_queue
-							.add_event(Event::SyncCompleted {
-								sync_type: SyncType::OnchainWallet,
-								synced_block_height: synced_height,
-							})
-							.await?;
-					}
+					let synced_height = wallet.current_best_block().height;
+					event_queue
+						.add_event(Event::SyncCompleted {
+							sync_type: SyncType::OnchainWallet,
+							synced_block_height: synced_height,
+						})
+						.await?;
 
 					// Check for balance changes and emit BalanceChanged event if needed
 					if let (Some(cm), Some(chain_mon), Some(cfg)) =

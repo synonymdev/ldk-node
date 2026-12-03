@@ -189,6 +189,28 @@ fn derived_wallet_incremental_sync_timeout(
 	Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS.saturating_add(request_count))
 }
 
+/// The deadline one additional wallet's sync would get on its own.
+fn additional_wallet_sync_timeout(
+	wallet_account: crate::config::OnchainWalletAccount, request: &super::WalletSyncRequest,
+	full_scan_settings: FullScanSettings,
+) -> Duration {
+	match request {
+		super::WalletSyncRequest::Incremental(_) if wallet_account.account_index == 0 => {
+			Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS)
+		},
+		super::WalletSyncRequest::Incremental(req) => derived_wallet_incremental_sync_timeout(
+			req.progress(),
+			additional_wallet_incremental_batch_size(
+				wallet_account.account_index,
+				full_scan_settings,
+			),
+		),
+		super::WalletSyncRequest::FullScan(req) => {
+			additional_wallet_full_scan_timeout(full_scan_settings, req.keychains().len())
+		},
+	}
+}
+
 pub(super) struct ElectrumChainSource {
 	server_url: String,
 	pub(super) sync_config: ElectrumSyncConfig,
@@ -398,6 +420,16 @@ impl ElectrumChainSource {
 			}
 		}
 
+		// The additional wallets share one connection, which the server answers in order, so each
+		// gets the deadline of the whole pass: the base timeout plus every wallet's request share.
+		let base_timeout = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
+		let pass_timeout =
+			additional_sync_requests.iter().fold(base_timeout, |total, (account, req)| {
+				let timeout =
+					additional_wallet_sync_timeout(*account, req, additional_full_scan_settings);
+				total.saturating_add(timeout.saturating_sub(base_timeout))
+			});
+
 		for (wallet_account, sync_req) in additional_sync_requests {
 			let client = Arc::clone(&electrum_client);
 			let connection = Arc::clone(&connection);
@@ -408,14 +440,6 @@ impl ElectrumChainSource {
 			);
 			match sync_req {
 				super::WalletSyncRequest::Incremental(req) => {
-					let timeout = if wallet_account.account_index == 0 {
-						Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS)
-					} else {
-						derived_wallet_incremental_sync_timeout(
-							req.progress(),
-							incremental_batch_size,
-						)
-					};
 					join_set.spawn(async move {
 						let result: Result<BdkUpdate, Error> = client
 							.get_incremental_sync_wallet_update(
@@ -423,7 +447,7 @@ impl ElectrumChainSource {
 								req,
 								txs.iter().cloned(),
 								incremental_batch_size,
-								timeout,
+								pass_timeout,
 							)
 							.await
 							.map(|u| u.into());
@@ -431,10 +455,6 @@ impl ElectrumChainSource {
 					});
 				},
 				super::WalletSyncRequest::FullScan(req) => {
-					let timeout = additional_wallet_full_scan_timeout(
-						additional_full_scan_settings,
-						req.keychains().len(),
-					);
 					join_set.spawn(async move {
 						let result: Result<BdkUpdate, Error> = client
 							.get_full_scan_wallet_update(
@@ -442,7 +462,7 @@ impl ElectrumChainSource {
 								req,
 								txs.iter().cloned(),
 								additional_full_scan_settings,
-								timeout,
+								pass_timeout,
 							)
 							.await
 							.map(|u| u.into());
@@ -887,6 +907,18 @@ impl ElectrumRuntimeClient {
 				Ok::<_, Error>(Arc::new(RwLock::new(Arc::new(client))))
 			})
 			.await?;
+
+		// Only additional syncs use this connection, so it idles between passes, and a server or
+		// NAT may have dropped it meanwhile. Find out before the pass, and reconnect if so.
+		let client = Arc::clone(&connection.read().unwrap());
+		let electrum_client = Arc::clone(&client.electrum_client);
+		let ping = self.runtime_handle.spawn_blocking(move || electrum_client.ping()).await;
+		if let Ok(Err(e)) = ping {
+			if electrum_connection_broken(&e) {
+				log_info!(self.logger, "Additional wallets' Electrum connection was closed: {}", e);
+				let _ = self.reconnect_client(connection, &client).await;
+			}
+		}
 		Ok(Arc::clone(connection))
 	}
 

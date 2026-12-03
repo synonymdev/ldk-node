@@ -3698,7 +3698,8 @@ mod derived_accounts {
 	use electrsd::corepc_node::{Conf as BitcoindConf, Node as BitcoinD};
 	use electrum_client::ElectrumApi;
 	use ldk_node::config::{
-		AddressType, BackgroundSyncConfig, ElectrumSyncConfig, OnchainWalletAccountConfig,
+		AddressType, BackgroundSyncConfig, ElectrumSyncConfig, EsploraSyncConfig,
+		OnchainWalletAccountConfig,
 	};
 	use ldk_node::payment::KeychainKind;
 	use ldk_node::{Builder, NodeError, RuntimeSyncIntervals};
@@ -4137,71 +4138,92 @@ mod derived_accounts {
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-	async fn test_electrum_background_sync_keeps_additional_wallets_on_their_own_interval() {
+	async fn test_background_sync_keeps_additional_wallets_on_their_own_interval() {
 		let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 		premine_blocks(&bitcoind.client, &electrsd.client).await;
-
-		let config = node_config(AddressType::NativeSegwit, vec![]);
-		crate::common::setup_builder!(builder, config.node_config);
-		let electrum_url = format!("tcp://{}", electrsd.electrum_url);
-		let sync_config = ElectrumSyncConfig {
-			background_sync_config: Some(BackgroundSyncConfig {
-				onchain_wallet_sync_interval_secs: 10,
-				lightning_wallet_sync_interval_secs: 10,
-				fee_rate_cache_update_interval_secs: 600,
-				additional_wallet_sync_interval_secs: 3_600,
-			}),
-			..Default::default()
-		};
-		builder.set_chain_source_electrum(electrum_url, Some(sync_config));
-		builder.set_log_facade_logger();
-		let node = builder.build().unwrap();
-		node.start().unwrap();
-
-		let xpub = node.export_onchain_wallet_account_xpub(AddressType::NativeSegwit, 1).unwrap();
-		node.add_onchain_wallet_account(AddressType::NativeSegwit, 1, xpub).unwrap();
-		let primary_address = node.onchain_payment().new_address().unwrap();
-		let derived_address =
-			node.onchain_payment().new_address_for_account(AddressType::NativeSegwit, 1).unwrap();
-		distribute_funds_unconfirmed(
-			&bitcoind.client,
-			&electrsd.client,
-			vec![primary_address, derived_address],
-			Amount::from_sat(100_000),
-		)
-		.await;
-		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
-
-		let balance = |account_index| {
-			node.get_balance_for_onchain_wallet_account(AddressType::NativeSegwit, account_index)
-				.unwrap()
-				.total_sats
-		};
-		let wait_for_balance = |account_index| async move {
-			for _ in 0..60 {
-				if balance(account_index) == 100_000 {
-					return;
-				}
-				tokio::time::sleep(Duration::from_millis(500)).await;
-			}
-			panic!("account {} was not synced in the background", account_index);
-		};
-
-		// The primary wallet syncs on its own interval; the derived account waits for its own.
-		wait_for_balance(0).await;
-		assert_eq!(balance(1), 0);
-
-		// A shorter interval set at runtime picks the derived account up.
-		node.update_sync_intervals(RuntimeSyncIntervals {
+		let intervals = |additional_wallet_sync_interval_secs| BackgroundSyncConfig {
 			onchain_wallet_sync_interval_secs: 10,
 			lightning_wallet_sync_interval_secs: 10,
 			fee_rate_cache_update_interval_secs: 600,
-			additional_wallet_sync_interval_secs: 10,
-		})
-		.unwrap();
-		wait_for_balance(1).await;
+			additional_wallet_sync_interval_secs,
+		};
 
-		node.stop().unwrap();
+		for electrum in [true, false] {
+			let config = node_config(AddressType::NativeSegwit, vec![]);
+			crate::common::setup_builder!(builder, config.node_config);
+			let background_sync_config = Some(intervals(3_600));
+			if electrum {
+				let sync_config =
+					ElectrumSyncConfig { background_sync_config, ..Default::default() };
+				builder.set_chain_source_electrum(
+					format!("tcp://{}", electrsd.electrum_url),
+					Some(sync_config),
+				);
+			} else {
+				builder.set_chain_source_esplora(
+					format!("http://{}", electrsd.esplora_url.as_ref().unwrap()),
+					Some(EsploraSyncConfig { background_sync_config }),
+				);
+			}
+			builder.set_log_facade_logger();
+			let node = builder.build().unwrap();
+			node.start().unwrap();
+
+			let xpub =
+				node.export_onchain_wallet_account_xpub(AddressType::NativeSegwit, 1).unwrap();
+			node.add_onchain_wallet_account(AddressType::NativeSegwit, 1, xpub).unwrap();
+			let primary_address = node.onchain_payment().new_address().unwrap();
+			let derived_address = node
+				.onchain_payment()
+				.new_address_for_account(AddressType::NativeSegwit, 1)
+				.unwrap();
+			distribute_funds_unconfirmed(
+				&bitcoind.client,
+				&electrsd.client,
+				vec![primary_address, derived_address],
+				Amount::from_sat(100_000),
+			)
+			.await;
+			generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+
+			let balance = |account_index| {
+				node.get_balance_for_onchain_wallet_account(
+					AddressType::NativeSegwit,
+					account_index,
+				)
+				.unwrap()
+				.total_sats
+			};
+			let wait_for_balance = |account_index| async move {
+				for _ in 0..60 {
+					if balance(account_index) == 100_000 {
+						return;
+					}
+					tokio::time::sleep(Duration::from_millis(500)).await;
+				}
+				panic!(
+					"account {} was not synced in the background (electrum: {})",
+					account_index, electrum
+				);
+			};
+
+			// The primary wallet syncs on its own interval; the derived account waits for its own.
+			wait_for_balance(0).await;
+			assert_eq!(balance(1), 0);
+
+			// A shorter interval set at runtime picks the derived account up.
+			let shorter = intervals(10);
+			node.update_sync_intervals(RuntimeSyncIntervals {
+				onchain_wallet_sync_interval_secs: shorter.onchain_wallet_sync_interval_secs,
+				lightning_wallet_sync_interval_secs: shorter.lightning_wallet_sync_interval_secs,
+				fee_rate_cache_update_interval_secs: shorter.fee_rate_cache_update_interval_secs,
+				additional_wallet_sync_interval_secs: shorter.additional_wallet_sync_interval_secs,
+			})
+			.unwrap();
+			wait_for_balance(1).await;
+
+			node.stop().unwrap();
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
