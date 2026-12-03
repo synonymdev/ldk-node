@@ -360,6 +360,8 @@ class SyncProgressView: UIView {
                 self.statusLabel.text = "Syncing Lightning: \(percent)%"
             case .feeRateCache:
                 self.statusLabel.text = "Updating fee rates: \(percent)%"
+            case .additionalOnchainWallets:
+                self.statusLabel.text = "Syncing other wallets: \(percent)%"
             }
 
             self.progressBar.isHidden = false
@@ -669,6 +671,7 @@ class SyncProgressFragment : Fragment() {
                 SyncType.ONCHAIN_WALLET -> "Syncing wallet..."
                 SyncType.LIGHTNING_WALLET -> "Syncing Lightning..."
                 SyncType.FEE_RATE_CACHE -> "Updating fee rates..."
+                SyncType.ADDITIONAL_ONCHAIN_WALLETS -> "Syncing other wallets..."
             }
 
             binding.progressContainer.visibility = View.VISIBLE
