@@ -42,6 +42,16 @@ pub(super) enum WalletSyncRequest {
 	Incremental(SyncRequest<(KeychainKind, u32)>),
 }
 
+/// Which on-chain wallets a sync pass covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnchainSyncScope {
+	/// The primary account-`0` wallet.
+	Primary,
+	/// Monitored account-`0` address types and derived accounts. They sync apart from the primary
+	/// wallet, on their own interval, so their sync never delays or times out the primary's.
+	Additional,
+}
+
 pub(crate) enum WalletSyncStatus {
 	Completed,
 	InProgress { subscribers: tokio::sync::broadcast::Sender<Result<(), Error>> },
@@ -158,15 +168,12 @@ fn check_evicted_transactions(
 	evicted_txids
 }
 
-// Check for evicted transactions and emit events for them.
-async fn check_and_emit_evicted_transactions<L2: Deref>(
-	prev_unconfirmed_txids: Vec<Txid>, wallet: &crate::wallet::Wallet,
-	event_queue: &EventQueue<L2>, logger: &Logger,
+// Emit events for transactions a sync found evicted from the mempool.
+async fn emit_evicted_transactions<L2: Deref>(
+	evicted_txids: Vec<Txid>, event_queue: &EventQueue<L2>, logger: &Logger,
 ) where
 	L2::Target: LdkLogger,
 {
-	let evicted_txids = check_evicted_transactions(prev_unconfirmed_txids, wallet, logger);
-
 	for txid in evicted_txids {
 		if let Err(e) = event_queue.add_event(Event::OnchainTransactionEvicted { txid }).await {
 			log_error!(logger, "Failed to push evicted transaction event to queue: {}", e);
@@ -231,16 +238,17 @@ pub(super) struct AdditionalSyncOutcome {
 
 pub(super) struct WalletSyncOutcome {
 	pub(super) events: Vec<BdkWalletEvent>,
+	pub(super) evicted_txids: Vec<Txid>,
 	pub(super) error: Option<Error>,
 }
 
 impl WalletSyncOutcome {
 	pub(super) fn new(events: Vec<BdkWalletEvent>, error: Option<Error>) -> Self {
-		Self { events, error }
+		Self { events, evicted_txids: Vec::new(), error }
 	}
 
 	pub(super) fn failed(error: Error) -> Self {
-		Self { events: Vec::new(), error: Some(error) }
+		Self { events: Vec::new(), evicted_txids: Vec::new(), error: Some(error) }
 	}
 
 	pub(super) fn result(&self) -> Result<(), Error> {
@@ -250,6 +258,7 @@ impl WalletSyncOutcome {
 
 pub(super) struct AppliedWalletSyncOutcome {
 	pub(super) events: Vec<BdkWalletEvent>,
+	pub(super) evicted_txids: Vec<Txid>,
 	pub(super) any_applied: bool,
 	pub(super) primary_applied: bool,
 	pub(super) error: Option<Error>,
@@ -298,11 +307,16 @@ pub(super) fn apply_additional_sync_results(
 	AdditionalSyncOutcome { events, any_applied, error }
 }
 
+/// Applies a pass's results. `apply_lock` serializes passes that overlap (primary and additional),
+/// so each reports only the evictions its own updates caused.
 pub(super) fn apply_wallet_sync_results(
 	primary_update: Option<BdkUpdate>, primary_error: Option<Error>, task_error: Option<Error>,
 	additional_results: Vec<(OnchainWalletAccount, Result<BdkUpdate, Error>)>,
 	onchain_wallet: &Wallet, node_metrics: &Arc<RwLock<NodeMetrics>>, logger: &Arc<Logger>,
+	apply_lock: &Mutex<()>,
 ) -> AppliedWalletSyncOutcome {
+	let _apply_guard = apply_lock.lock().unwrap();
+	let prev_unconfirmed_txids = onchain_wallet.get_unconfirmed_txids();
 	let mut events = Vec::new();
 	let mut primary_applied = false;
 	let mut error = primary_error;
@@ -327,9 +341,11 @@ pub(super) fn apply_wallet_sync_results(
 		apply_additional_sync_results(additional_results, onchain_wallet, node_metrics, logger);
 	events.extend(additional_outcome.events);
 	error = error.or(additional_outcome.error);
+	let evicted_txids = check_evicted_transactions(prev_unconfirmed_txids, onchain_wallet, logger);
 
 	AppliedWalletSyncOutcome {
 		events,
+		evicted_txids,
 		any_applied: primary_applied || additional_outcome.any_applied,
 		primary_applied,
 		error,
@@ -377,6 +393,7 @@ mod sync_tests {
 			&node.wallet,
 			&node.node_metrics,
 			&node.logger,
+			&Mutex::new(()),
 		);
 
 		assert!(outcome.primary_applied);
@@ -865,31 +882,45 @@ impl ChainSource {
 		&self, wallet: Arc<Wallet>, channel_manager: Option<Arc<ChannelManager>>,
 		chain_monitor: Option<Arc<ChainMonitor>>,
 	) -> Result<(), Error> {
+		// The primary and additional wallets sync concurrently, each applying its own results as
+		// soon as they arrive.
 		let event_queue = self.event_queue.lock().unwrap().clone();
-		if let Some(event_queue) = event_queue {
-			// Use event-emitting sync path
-			self.sync_onchain_wallet_with_events(
-				Some(&event_queue),
-				channel_manager.as_ref(),
-				chain_monitor.as_ref(),
-				self.config(),
-			)
-			.await
-		} else {
-			// Simple sync without events (event_queue not set)
-			match &self.kind {
-				ChainSourceKind::Esplora(esplora_chain_source) => {
-					esplora_chain_source.sync_onchain_wallet(wallet).await.result()
-				},
-				ChainSourceKind::Electrum(electrum_chain_source) => {
-					electrum_chain_source.sync_onchain_wallet(wallet).await.result()
-				},
-				ChainSourceKind::Bitcoind(_) => {
-					// Bitcoind sync is handled differently
-					Ok(())
-				},
+		let sync_scope = |scope| {
+			let (event_queue, wallet) = (event_queue.clone(), Arc::clone(&wallet));
+			let (channel_manager, chain_monitor) = (channel_manager.clone(), chain_monitor.clone());
+			async move {
+				if let Some(event_queue) = event_queue {
+					// Use event-emitting sync path
+					self.sync_onchain_wallet_with_events(
+						Some(&event_queue),
+						channel_manager.as_ref(),
+						chain_monitor.as_ref(),
+						self.config(),
+						scope,
+					)
+					.await
+				} else {
+					// Simple sync without events (event_queue not set)
+					match &self.kind {
+						ChainSourceKind::Esplora(esplora_chain_source) => {
+							esplora_chain_source.sync_onchain_wallet(wallet, scope).await.result()
+						},
+						ChainSourceKind::Electrum(electrum_chain_source) => {
+							electrum_chain_source.sync_onchain_wallet(wallet, scope).await.result()
+						},
+						ChainSourceKind::Bitcoind(_) => {
+							// Bitcoind sync is handled differently
+							Ok(())
+						},
+					}
+				}
 			}
-		}
+		};
+		let (primary, additional) = tokio::join!(
+			sync_scope(OnchainSyncScope::Primary),
+			sync_scope(OnchainSyncScope::Additional)
+		);
+		primary.and(additional)
 	}
 
 	fn config(&self) -> Option<&Arc<Config>> {
@@ -901,6 +932,75 @@ impl ChainSource {
 	}
 
 	async fn start_tx_based_sync_loop(
+		&self, stop_sync_receiver: tokio::sync::watch::Receiver<()>,
+		config_receiver: tokio::sync::watch::Receiver<BackgroundSyncConfig>,
+		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
+		output_sweeper: Arc<Sweeper>, background_sync_config: &BackgroundSyncConfig,
+		logger: Arc<Logger>,
+	) {
+		// Polled side by side, so neither loop waits on the other's sync.
+		tokio::join!(
+			self.run_additional_wallet_sync_loop(
+				stop_sync_receiver.clone(),
+				config_receiver.clone(),
+				&channel_manager,
+				&chain_monitor,
+				background_sync_config,
+				&logger,
+			),
+			self.run_tx_based_sync_loop(
+				stop_sync_receiver,
+				config_receiver,
+				Arc::clone(&channel_manager),
+				Arc::clone(&chain_monitor),
+				output_sweeper,
+				background_sync_config,
+				Arc::clone(&logger),
+			),
+		);
+	}
+
+	// Syncs the additional on-chain wallets on their own interval.
+	async fn run_additional_wallet_sync_loop(
+		&self, mut stop_sync_receiver: tokio::sync::watch::Receiver<()>,
+		mut config_receiver: tokio::sync::watch::Receiver<BackgroundSyncConfig>,
+		channel_manager: &Arc<ChannelManager>, chain_monitor: &Arc<ChainMonitor>,
+		background_sync_config: &BackgroundSyncConfig, logger: &Arc<Logger>,
+	) {
+		let new_interval = |secs: u64| {
+			let mut interval = tokio::time::interval(Duration::from_secs(
+				secs.max(WALLET_SYNC_INTERVAL_MINIMUM_SECS),
+			));
+			interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+			interval
+		};
+		let mut sync_interval =
+			new_interval(background_sync_config.additional_wallet_sync_interval_secs);
+		loop {
+			tokio::select! {
+				_ = stop_sync_receiver.changed() => {
+					log_trace!(logger, "Stopping background syncing of additional on-chain wallets.");
+					return;
+				}
+				Ok(()) = config_receiver.changed() => {
+					let secs = config_receiver.borrow().additional_wallet_sync_interval_secs;
+					sync_interval = new_interval(secs);
+				}
+				_ = sync_interval.tick() => {
+					let event_queue = self.event_queue.lock().unwrap().clone();
+					let _ = self.sync_onchain_wallet_with_events(
+						event_queue.as_ref(),
+						Some(channel_manager),
+						Some(chain_monitor),
+						self.config(),
+						OnchainSyncScope::Additional,
+					).await;
+				}
+			}
+		}
+	}
+
+	async fn run_tx_based_sync_loop(
 		&self, mut stop_sync_receiver: tokio::sync::watch::Receiver<()>,
 		mut config_receiver: tokio::sync::watch::Receiver<BackgroundSyncConfig>,
 		channel_manager: Arc<ChannelManager>, chain_monitor: Arc<ChainMonitor>,
@@ -947,10 +1047,11 @@ impl ChainSource {
 					let new_config = config_receiver.borrow().clone();
 					log_info!(
 						logger,
-						"Background sync intervals updated: onchain={}s, lightning={}s, fee_rate={}s",
+						"Background sync intervals updated: onchain={}s, lightning={}s, fee_rate={}s, additional_wallets={}s",
 						new_config.onchain_wallet_sync_interval_secs,
 						new_config.lightning_wallet_sync_interval_secs,
 						new_config.fee_rate_cache_update_interval_secs,
+						new_config.additional_wallet_sync_interval_secs,
 					);
 
 					// Reset intervals with new durations (enforce minimum)
@@ -986,6 +1087,7 @@ impl ChainSource {
 						Some(&channel_manager),
 						Some(&chain_monitor),
 						self.config(),
+						OnchainSyncScope::Primary,
 					).await;
 				}
 				_ = fee_rate_update_interval.tick() => {
@@ -1032,18 +1134,15 @@ impl ChainSource {
 	async fn sync_onchain_wallet_with_events(
 		&self, event_queue: Option<&Arc<EventQueue<Arc<Logger>>>>,
 		channel_manager: Option<&Arc<ChannelManager>>, chain_monitor: Option<&Arc<ChainMonitor>>,
-		config: Option<&Arc<Config>>,
+		config: Option<&Arc<Config>>, scope: OnchainSyncScope,
 	) -> Result<(), Error> {
 		let wallet = self.onchain_wallet.lock().unwrap().clone();
 		let wallet = wallet.ok_or(Error::WalletOperationFailed)?;
 
 		match &self.kind {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
-				// Track unconfirmed transactions before sync to detect evictions
-				let prev_unconfirmed_txids = wallet.get_unconfirmed_txids();
-
-				let WalletSyncOutcome { events: wallet_events, error: sync_error } =
-					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet)).await;
+				let WalletSyncOutcome { events: wallet_events, evicted_txids, error: sync_error } =
+					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
 
 				// Process wallet events if event queue is provided
 				if let Some(event_queue) = event_queue {
@@ -1063,23 +1162,17 @@ impl ChainSource {
 				}
 
 				if let Some(event_queue) = event_queue {
-					// Check for evicted transactions
-					check_and_emit_evicted_transactions(
-						prev_unconfirmed_txids,
-						&wallet,
-						event_queue,
-						&self.logger,
-					)
-					.await;
+					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
 
-					// Emit SyncCompleted event
-					let synced_height = wallet.current_best_block().height;
-					event_queue
-						.add_event(Event::SyncCompleted {
-							sync_type: SyncType::OnchainWallet,
-							synced_block_height: synced_height,
-						})
-						.await?;
+					if scope == OnchainSyncScope::Primary {
+						let synced_height = wallet.current_best_block().height;
+						event_queue
+							.add_event(Event::SyncCompleted {
+								sync_type: SyncType::OnchainWallet,
+								synced_block_height: synced_height,
+							})
+							.await?;
+					}
 					// Check for balance changes and emit BalanceChanged event if needed
 					if let (Some(cm), Some(chain_mon), Some(cfg)) =
 						(channel_manager, chain_monitor, config)
@@ -1135,11 +1228,8 @@ impl ChainSource {
 				Ok(())
 			},
 			ChainSourceKind::Electrum(electrum_chain_source) => {
-				// Track unconfirmed transactions before sync to detect evictions
-				let prev_unconfirmed_txids = wallet.get_unconfirmed_txids();
-
-				let WalletSyncOutcome { events: wallet_events, error: sync_error } =
-					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet)).await;
+				let WalletSyncOutcome { events: wallet_events, evicted_txids, error: sync_error } =
+					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
 
 				// Process wallet events if event queue is provided
 				if let Some(event_queue) = event_queue {
@@ -1159,23 +1249,17 @@ impl ChainSource {
 				}
 
 				if let Some(event_queue) = event_queue {
-					// Check for evicted transactions
-					check_and_emit_evicted_transactions(
-						prev_unconfirmed_txids,
-						&wallet,
-						event_queue,
-						&self.logger,
-					)
-					.await;
+					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
 
-					// Emit SyncCompleted event
-					let synced_height = wallet.current_best_block().height;
-					event_queue
-						.add_event(Event::SyncCompleted {
-							sync_type: SyncType::OnchainWallet,
-							synced_block_height: synced_height,
-						})
-						.await?;
+					if scope == OnchainSyncScope::Primary {
+						let synced_height = wallet.current_best_block().height;
+						event_queue
+							.add_event(Event::SyncCompleted {
+								sync_type: SyncType::OnchainWallet,
+								synced_block_height: synced_height,
+							})
+							.await?;
+					}
 
 					// Check for balance changes and emit BalanceChanged event if needed
 					if let (Some(cm), Some(chain_mon), Some(cfg)) =

@@ -700,6 +700,7 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 /// | `onchain_wallet_sync_interval_secs`    | 80                 |
 /// | `lightning_wallet_sync_interval_secs`  | 30                 |
 /// | `fee_rate_cache_update_interval_secs`  | 600                |
+/// | `additional_wallet_sync_interval_secs` | 80                 |
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BackgroundSyncConfig {
 	/// The time in-between background sync attempts of the onchain wallet, in seconds.
@@ -716,6 +717,15 @@ pub struct BackgroundSyncConfig {
 	///
 	/// **Note:** A minimum of 10 seconds is enforced when background syncing is enabled.
 	pub fee_rate_cache_update_interval_secs: u64,
+
+	/// The time in-between background sync attempts of the additional on-chain wallets
+	/// (monitored account-`0` address types and derived accounts), in seconds.
+	///
+	/// These wallets sync apart from the primary wallet, so their sync never delays or times out
+	/// the primary wallet's. Electrum syncs them over their own connection.
+	///
+	/// **Note:** A minimum of 10 seconds is enforced when background syncing is enabled.
+	pub additional_wallet_sync_interval_secs: u64,
 }
 
 impl Default for BackgroundSyncConfig {
@@ -724,6 +734,7 @@ impl Default for BackgroundSyncConfig {
 			onchain_wallet_sync_interval_secs: DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS,
 			lightning_wallet_sync_interval_secs: DEFAULT_LDK_WALLET_SYNC_INTERVAL_SECS,
 			fee_rate_cache_update_interval_secs: DEFAULT_FEE_RATE_CACHE_UPDATE_INTERVAL_SECS,
+			additional_wallet_sync_interval_secs: DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS,
 		}
 	}
 }
@@ -740,6 +751,7 @@ impl Default for BackgroundSyncConfig {
 /// | `onchain_wallet_sync_interval_secs`    | 80           |
 /// | `lightning_wallet_sync_interval_secs`  | 30           |
 /// | `fee_rate_cache_update_interval_secs`  | 600          |
+/// | `additional_wallet_sync_interval_secs` | 80           |
 ///
 /// [`Node::update_sync_intervals`]: crate::Node::update_sync_intervals
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -758,6 +770,12 @@ pub struct RuntimeSyncIntervals {
 	///
 	/// **Note:** A minimum of 10 seconds is enforced.
 	pub fee_rate_cache_update_interval_secs: u64,
+
+	/// Interval for syncing the additional on-chain wallets (monitored account-`0` address types
+	/// and derived accounts), in seconds.
+	///
+	/// **Note:** A minimum of 10 seconds is enforced.
+	pub additional_wallet_sync_interval_secs: u64,
 }
 
 impl Default for RuntimeSyncIntervals {
@@ -766,6 +784,7 @@ impl Default for RuntimeSyncIntervals {
 			onchain_wallet_sync_interval_secs: DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS,
 			lightning_wallet_sync_interval_secs: DEFAULT_LDK_WALLET_SYNC_INTERVAL_SECS,
 			fee_rate_cache_update_interval_secs: DEFAULT_FEE_RATE_CACHE_UPDATE_INTERVAL_SECS,
+			additional_wallet_sync_interval_secs: DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS,
 		}
 	}
 }
@@ -777,6 +796,7 @@ impl RuntimeSyncIntervals {
 	/// - On-chain wallet sync: 5 minutes (was 80 seconds)
 	/// - Lightning wallet sync: 2 minutes (was 30 seconds)
 	/// - Fee rate cache: 30 minutes (was 10 minutes)
+	/// - Additional on-chain wallets sync: 5 minutes (was 80 seconds)
 	///
 	/// Ideal for Android foreground services when the app goes to background.
 	pub fn battery_saving() -> Self {
@@ -784,6 +804,7 @@ impl RuntimeSyncIntervals {
 			onchain_wallet_sync_interval_secs: 300,    // 5 minutes
 			lightning_wallet_sync_interval_secs: 120,  // 2 minutes
 			fee_rate_cache_update_interval_secs: 1800, // 30 minutes
+			additional_wallet_sync_interval_secs: 300, // 5 minutes
 		}
 	}
 }
@@ -794,6 +815,7 @@ impl From<RuntimeSyncIntervals> for BackgroundSyncConfig {
 			onchain_wallet_sync_interval_secs: intervals.onchain_wallet_sync_interval_secs,
 			lightning_wallet_sync_interval_secs: intervals.lightning_wallet_sync_interval_secs,
 			fee_rate_cache_update_interval_secs: intervals.fee_rate_cache_update_interval_secs,
+			additional_wallet_sync_interval_secs: intervals.additional_wallet_sync_interval_secs,
 		}
 	}
 }
@@ -850,8 +872,9 @@ pub struct ElectrumSyncConfig {
 	///
 	/// Set to `0` to use the safe 10-second default. The effective maximum is 255 seconds (the
 	/// underlying `electrum_client` crate uses a `u8`); larger values are capped with a warning.
-	/// Note that two TCP connections are opened at node start (on-chain and Lightning sync), so
-	/// budget accordingly when tuning this value. Defaults to 10 seconds.
+	/// Note that two TCP connections are opened at node start (on-chain and Lightning sync), and a
+	/// third on the first sync of additional wallets, so budget accordingly when tuning this value.
+	/// Defaults to 10 seconds.
 	pub connection_timeout_secs: u64,
 	/// Batch size for Electrum full scans of non-primary wallets.
 	///
