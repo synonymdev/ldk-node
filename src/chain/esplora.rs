@@ -166,7 +166,7 @@ impl EsploraChainSource {
 			},
 		};
 		if scope == OnchainSyncScope::Additional && additional_accounts.is_empty() {
-			return Ok(super::WalletSyncOutcome::new(Vec::new(), None));
+			return Ok(super::WalletSyncOutcome::skipped());
 		}
 		let additional_sync_requests = super::collect_additional_sync_requests(
 			&additional_accounts,
@@ -381,6 +381,7 @@ impl EsploraChainSource {
 			events: outcome.events,
 			evicted_txids: outcome.evicted_txids,
 			error: outcome.error,
+			skipped: false,
 		})
 	}
 

@@ -342,7 +342,7 @@ impl ElectrumChainSource {
 			},
 		};
 		if scope == OnchainSyncScope::Additional && additional_accounts.is_empty() {
-			return Ok(super::WalletSyncOutcome::new(Vec::new(), None));
+			return Ok(super::WalletSyncOutcome::skipped());
 		}
 		// Additional wallets use their own connection: an Electrum server answers a connection's
 		// requests in order, so on a shared one the primary's would wait behind theirs.
@@ -551,6 +551,7 @@ impl ElectrumChainSource {
 			events: outcome.events,
 			evicted_txids: outcome.evicted_txids,
 			error: outcome.error,
+			skipped: false,
 		})
 	}
 

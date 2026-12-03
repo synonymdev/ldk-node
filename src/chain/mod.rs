@@ -9,7 +9,7 @@ mod bitcoind;
 mod electrum;
 mod esplora;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -50,6 +50,71 @@ pub(crate) enum OnchainSyncScope {
 	/// Monitored account-`0` address types and derived accounts. They sync apart from the primary
 	/// wallet, on their own interval, so their sync never delays or times out the primary's.
 	Additional,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum OnchainTxEventKind {
+	Received,
+	Confirmed,
+	Reorged,
+	Replaced,
+}
+
+const MAX_EMITTED_TX_EVENTS: usize = 1000;
+
+// A transaction paying both the primary and an additional wallet shows up in both passes, so
+// wallet events are deduplicated across passes, not per pass. Bounded: the oldest go first.
+#[derive(Default)]
+struct EmittedTxEvents {
+	seen: HashSet<(Txid, OnchainTxEventKind)>,
+	order: VecDeque<(Txid, OnchainTxEventKind)>,
+}
+
+impl EmittedTxEvents {
+	// Returns `false` if the event was already emitted.
+	fn insert(&mut self, txid: Txid, kind: OnchainTxEventKind) -> bool {
+		if !self.seen.insert((txid, kind)) {
+			return false;
+		}
+		self.order.push_back((txid, kind));
+		if self.order.len() > MAX_EMITTED_TX_EVENTS {
+			if let Some(oldest) = self.order.pop_front() {
+				self.seen.remove(&oldest);
+			}
+		}
+		true
+	}
+
+	// Lets the event be emitted again, e.g. a confirmation after a reorg.
+	fn remove(&mut self, txid: Txid, kind: OnchainTxEventKind) {
+		if self.seen.remove(&(txid, kind)) {
+			self.order.retain(|entry| *entry != (txid, kind));
+		}
+	}
+}
+
+// State shared by the primary and additional passes' event emission.
+#[derive(Default)]
+struct SyncEventsState {
+	primary_synced: bool,
+	additional_synced: bool,
+	emitted_tx_events: EmittedTxEvents,
+}
+
+impl SyncEventsState {
+	// Records a successful pass and returns whether it should emit `SyncCompleted`. It is only
+	// emitted once both the primary and the additional wallets have synced since start, so it
+	// always means every wallet has synced. A pass with no additional wallets emits it only when
+	// it is the one that completes the pair.
+	fn record_synced(&mut self, scope: OnchainSyncScope, skipped: bool) -> bool {
+		let was_complete = self.primary_synced && self.additional_synced;
+		match scope {
+			OnchainSyncScope::Primary => self.primary_synced = true,
+			OnchainSyncScope::Additional => self.additional_synced = true,
+		}
+		let complete = self.primary_synced && self.additional_synced;
+		complete && (!skipped || !was_complete)
+	}
 }
 
 pub(crate) enum WalletSyncStatus {
@@ -114,7 +179,7 @@ pub(crate) struct ChainSource {
 	sync_config_sender: Option<tokio::sync::watch::Sender<BackgroundSyncConfig>>,
 	// Serializes the primary and additional passes' event emission, so `BalanceChanged` compares
 	// against the balance the other pass last reported.
-	sync_events_lock: tokio::sync::Mutex<()>,
+	sync_events: tokio::sync::Mutex<SyncEventsState>,
 }
 
 enum ChainSourceKind {
@@ -174,10 +239,13 @@ fn check_evicted_transactions(
 // Emit events for transactions a sync found evicted from the mempool.
 async fn emit_evicted_transactions<L2: Deref>(
 	evicted_txids: Vec<Txid>, event_queue: &EventQueue<L2>, logger: &Logger,
+	emitted_tx_events: &mut EmittedTxEvents,
 ) where
 	L2::Target: LdkLogger,
 {
 	for txid in evicted_txids {
+		// A rebroadcast of an evicted transaction is reported as received again.
+		emitted_tx_events.remove(txid, OnchainTxEventKind::Received);
 		if let Err(e) = event_queue.add_event(Event::OnchainTransactionEvicted { txid }).await {
 			log_error!(logger, "Failed to push evicted transaction event to queue: {}", e);
 		}
@@ -243,15 +311,21 @@ pub(super) struct WalletSyncOutcome {
 	pub(super) events: Vec<BdkWalletEvent>,
 	pub(super) evicted_txids: Vec<Txid>,
 	pub(super) error: Option<Error>,
+	// An additional pass with no additional wallets to sync.
+	pub(super) skipped: bool,
 }
 
 impl WalletSyncOutcome {
 	pub(super) fn new(events: Vec<BdkWalletEvent>, error: Option<Error>) -> Self {
-		Self { events, evicted_txids: Vec::new(), error }
+		Self { events, evicted_txids: Vec::new(), error, skipped: false }
 	}
 
 	pub(super) fn failed(error: Error) -> Self {
-		Self { events: Vec::new(), evicted_txids: Vec::new(), error: Some(error) }
+		Self::new(Vec::new(), Some(error))
+	}
+
+	pub(super) fn skipped() -> Self {
+		Self { skipped: true, ..Self::new(Vec::new(), None) }
 	}
 
 	pub(super) fn result(&self) -> Result<(), Error> {
@@ -408,6 +482,28 @@ mod sync_tests {
 	}
 
 	#[test]
+	fn sync_completed_waits_for_both_scopes() {
+		let mut state = SyncEventsState::default();
+		assert!(!state.record_synced(OnchainSyncScope::Primary, false));
+		// No additional wallets: the skipped pass completes the pair.
+		assert!(state.record_synced(OnchainSyncScope::Additional, true));
+		assert!(!state.record_synced(OnchainSyncScope::Additional, true));
+		assert!(state.record_synced(OnchainSyncScope::Primary, false));
+		assert!(state.record_synced(OnchainSyncScope::Additional, false));
+	}
+
+	#[test]
+	fn tx_events_dedupe_across_passes_until_reorg() {
+		let txid = Txid::all_zeros();
+		let mut emitted = EmittedTxEvents::default();
+		assert!(emitted.insert(txid, OnchainTxEventKind::Received));
+		assert!(!emitted.insert(txid, OnchainTxEventKind::Received));
+		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed));
+		emitted.remove(txid, OnchainTxEventKind::Confirmed);
+		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed));
+	}
+
+	#[test]
 	fn wallet_sync_outcome_preserves_events_on_failure() {
 		let block = bitcoin::BlockHash::all_zeros();
 		let event = BdkWalletEvent::ChainTipChanged {
@@ -455,23 +551,34 @@ mod sync_tests {
 	}
 }
 
-// Process BDK wallet events and emit corresponding ldk-node events via the event queue.
-// When a transaction touches multiple wallet accounts, each wallet emits its own
-// BdkWalletEvent, so we deduplicate by txid before forwarding to the event queue.
-async fn process_wallet_events<L2: Deref>(
-	wallet_events: Vec<BdkWalletEvent>, wallet: &crate::wallet::Wallet,
-	event_queue: &EventQueue<L2>, logger: &Arc<Logger>,
-	channel_manager: Option<&Arc<ChannelManager>>, _chain_monitor: Option<&Arc<ChainMonitor>>,
+async fn emit_onchain_sync_completed<L2: Deref>(
+	wallet: &Wallet, event_queue: &EventQueue<L2>,
 ) -> Result<(), Error>
 where
 	L2::Target: LdkLogger,
 {
-	// Use per-type sets so that two wallets with different prior state can each contribute
-	// their event type for the same txid without suppressing the other.
-	let mut seen_received_txids = std::collections::HashSet::new();
-	let mut seen_confirmed_txids = std::collections::HashSet::new();
-	let mut seen_reorged_txids = std::collections::HashSet::new();
-	let mut seen_replaced_txids = std::collections::HashSet::new();
+	event_queue
+		.add_event(Event::SyncCompleted {
+			sync_type: SyncType::OnchainWallet,
+			synced_block_height: wallet.current_best_block().height,
+		})
+		.await
+}
+
+// Process BDK wallet events and emit corresponding ldk-node events via the event queue.
+// When a transaction touches multiple wallet accounts, each wallet emits its own
+// BdkWalletEvent, so we deduplicate by txid and event type before forwarding to the event queue.
+// Per event type, so that two wallets with different prior state can each contribute their event
+// type for the same txid without suppressing the other.
+async fn process_wallet_events<L2: Deref>(
+	wallet_events: Vec<BdkWalletEvent>, wallet: &crate::wallet::Wallet,
+	event_queue: &EventQueue<L2>, logger: &Arc<Logger>,
+	channel_manager: Option<&Arc<ChannelManager>>, _chain_monitor: Option<&Arc<ChainMonitor>>,
+	emitted_tx_events: &mut EmittedTxEvents,
+) -> Result<(), Error>
+where
+	L2::Target: LdkLogger,
+{
 	let transaction_confirmations = wallet.transaction_confirmations();
 
 	for wallet_event in wallet_events {
@@ -485,9 +592,10 @@ where
 					);
 					continue;
 				};
-				if !seen_confirmed_txids.insert(txid) {
+				if !emitted_tx_events.insert(txid, OnchainTxEventKind::Confirmed) {
 					continue;
 				}
+				emitted_tx_events.remove(txid, OnchainTxEventKind::Reorged);
 				let details = get_transaction_details(&txid, wallet, channel_manager)
 					.unwrap_or_else(|| {
 						log_error!(logger, "Transaction {} not found in wallet", txid);
@@ -520,9 +628,10 @@ where
 			BdkWalletEvent::TxUnconfirmed { txid, old_block_time, .. } => {
 				match old_block_time {
 					Some(_) => {
-						if !seen_reorged_txids.insert(txid) {
+						if !emitted_tx_events.insert(txid, OnchainTxEventKind::Reorged) {
 							continue;
 						}
+						emitted_tx_events.remove(txid, OnchainTxEventKind::Confirmed);
 						// Transaction was previously confirmed but is now unconfirmed (reorg)
 						log_info!(
 							logger,
@@ -536,7 +645,7 @@ where
 						})?;
 					},
 					None => {
-						if !seen_received_txids.insert(txid) {
+						if !emitted_tx_events.insert(txid, OnchainTxEventKind::Received) {
 							continue;
 						}
 						// New unconfirmed transaction detected in mempool
@@ -577,7 +686,7 @@ where
 				// We don't emit an event for chain tip changes as this is too noisy
 			},
 			BdkWalletEvent::TxReplaced { txid, conflicts, .. } => {
-				if !seen_replaced_txids.insert(txid) {
+				if !emitted_tx_events.insert(txid, OnchainTxEventKind::Replaced) {
 					continue;
 				}
 				let conflict_txids: Vec<Txid> =
@@ -636,7 +745,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender,
-				sync_events_lock: tokio::sync::Mutex::new(()),
+				sync_events: tokio::sync::Mutex::new(SyncEventsState::default()),
 			},
 			None,
 		)
@@ -674,7 +783,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender,
-				sync_events_lock: tokio::sync::Mutex::new(()),
+				sync_events: tokio::sync::Mutex::new(SyncEventsState::default()),
 			},
 			None,
 		)
@@ -707,7 +816,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender: None,
-				sync_events_lock: tokio::sync::Mutex::new(()),
+				sync_events: tokio::sync::Mutex::new(SyncEventsState::default()),
 			},
 			best_block,
 		)
@@ -741,7 +850,7 @@ impl ChainSource {
 				onchain_wallet: Arc::new(Mutex::new(None)),
 				event_queue: Arc::new(Mutex::new(None)),
 				sync_config_sender: None,
-				sync_events_lock: tokio::sync::Mutex::new(()),
+				sync_events: tokio::sync::Mutex::new(SyncEventsState::default()),
 			},
 			best_block,
 		)
@@ -904,6 +1013,7 @@ impl ChainSource {
 						chain_monitor.as_ref(),
 						self.config(),
 						scope,
+						false,
 					)
 					.await
 				} else {
@@ -927,7 +1037,12 @@ impl ChainSource {
 			sync_scope(OnchainSyncScope::Primary),
 			sync_scope(OnchainSyncScope::Additional)
 		);
-		primary.and(additional)
+		primary.and(additional)?;
+		// One `SyncCompleted` per call, once both passes succeeded.
+		if let Some(event_queue) = event_queue {
+			emit_onchain_sync_completed(&wallet, &event_queue).await?;
+		}
+		Ok(())
 	}
 
 	fn config(&self) -> Option<&Arc<Config>> {
@@ -1001,6 +1116,7 @@ impl ChainSource {
 						Some(chain_monitor),
 						self.config(),
 						OnchainSyncScope::Additional,
+						true,
 					).await;
 				}
 			}
@@ -1095,6 +1211,7 @@ impl ChainSource {
 						Some(&chain_monitor),
 						self.config(),
 						OnchainSyncScope::Primary,
+						true,
 					).await;
 				}
 				_ = fee_rate_update_interval.tick() => {
@@ -1141,16 +1258,28 @@ impl ChainSource {
 	async fn sync_onchain_wallet_with_events(
 		&self, event_queue: Option<&Arc<EventQueue<Arc<Logger>>>>,
 		channel_manager: Option<&Arc<ChannelManager>>, chain_monitor: Option<&Arc<ChainMonitor>>,
-		config: Option<&Arc<Config>>, scope: OnchainSyncScope,
+		config: Option<&Arc<Config>>, scope: OnchainSyncScope, emit_sync_completed: bool,
 	) -> Result<(), Error> {
 		let wallet = self.onchain_wallet.lock().unwrap().clone();
 		let wallet = wallet.ok_or(Error::WalletOperationFailed)?;
 
 		match &self.kind {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
-				let WalletSyncOutcome { events: wallet_events, evicted_txids, error: sync_error } =
-					esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
-				let _events_guard = self.sync_events_lock.lock().await;
+				let WalletSyncOutcome {
+					events: wallet_events,
+					evicted_txids,
+					error: sync_error,
+					skipped,
+				} = esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
+				let mut events_state = self.sync_events.lock().await;
+				if skipped {
+					if events_state.record_synced(scope, true) && emit_sync_completed {
+						if let Some(event_queue) = event_queue {
+							emit_onchain_sync_completed(&wallet, event_queue).await?;
+						}
+					}
+					return Ok(());
+				}
 
 				// Process wallet events if event queue is provided
 				if let Some(event_queue) = event_queue {
@@ -1161,24 +1290,28 @@ impl ChainSource {
 						&self.logger,
 						channel_manager,
 						chain_monitor,
+						&mut events_state.emitted_tx_events,
 					)
 					.await?;
 					// Applied even when another wallet in the pass failed.
-					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
+					emit_evicted_transactions(
+						evicted_txids,
+						event_queue,
+						&self.logger,
+						&mut events_state.emitted_tx_events,
+					)
+					.await;
 				}
 
 				if let Some(error) = sync_error {
 					return Err(error);
 				}
 
+				let sync_completed = events_state.record_synced(scope, false);
 				if let Some(event_queue) = event_queue {
-					let synced_height = wallet.current_best_block().height;
-					event_queue
-						.add_event(Event::SyncCompleted {
-							sync_type: SyncType::OnchainWallet,
-							synced_block_height: synced_height,
-						})
-						.await?;
+					if sync_completed && emit_sync_completed {
+						emit_onchain_sync_completed(&wallet, event_queue).await?;
+					}
 					// Check for balance changes and emit BalanceChanged event if needed
 					if let (Some(cm), Some(chain_mon), Some(cfg)) =
 						(channel_manager, chain_monitor, config)
@@ -1234,9 +1367,21 @@ impl ChainSource {
 				Ok(())
 			},
 			ChainSourceKind::Electrum(electrum_chain_source) => {
-				let WalletSyncOutcome { events: wallet_events, evicted_txids, error: sync_error } =
-					electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
-				let _events_guard = self.sync_events_lock.lock().await;
+				let WalletSyncOutcome {
+					events: wallet_events,
+					evicted_txids,
+					error: sync_error,
+					skipped,
+				} = electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
+				let mut events_state = self.sync_events.lock().await;
+				if skipped {
+					if events_state.record_synced(scope, true) && emit_sync_completed {
+						if let Some(event_queue) = event_queue {
+							emit_onchain_sync_completed(&wallet, event_queue).await?;
+						}
+					}
+					return Ok(());
+				}
 
 				// Process wallet events if event queue is provided
 				if let Some(event_queue) = event_queue {
@@ -1247,24 +1392,28 @@ impl ChainSource {
 						&self.logger,
 						channel_manager,
 						chain_monitor,
+						&mut events_state.emitted_tx_events,
 					)
 					.await?;
 					// Applied even when another wallet in the pass failed.
-					emit_evicted_transactions(evicted_txids, event_queue, &self.logger).await;
+					emit_evicted_transactions(
+						evicted_txids,
+						event_queue,
+						&self.logger,
+						&mut events_state.emitted_tx_events,
+					)
+					.await;
 				}
 
 				if let Some(error) = sync_error {
 					return Err(error);
 				}
 
+				let sync_completed = events_state.record_synced(scope, false);
 				if let Some(event_queue) = event_queue {
-					let synced_height = wallet.current_best_block().height;
-					event_queue
-						.add_event(Event::SyncCompleted {
-							sync_type: SyncType::OnchainWallet,
-							synced_block_height: synced_height,
-						})
-						.await?;
+					if sync_completed && emit_sync_completed {
+						emit_onchain_sync_completed(&wallet, event_queue).await?;
+					}
 
 					// Check for balance changes and emit BalanceChanged event if needed
 					if let (Some(cm), Some(chain_mon), Some(cfg)) =
