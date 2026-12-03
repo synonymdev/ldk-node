@@ -222,7 +222,7 @@ pub(super) struct ElectrumChainSource {
 	fee_estimator: Arc<OnchainFeeEstimator>,
 	pub(super) kv_store: Arc<DynStore>,
 	pub(super) config: Arc<Config>,
-	address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
+	pub(super) address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
 	logger: Arc<Logger>,
 	pub(super) node_metrics: Arc<RwLock<NodeMetrics>>,
 }
@@ -295,7 +295,8 @@ impl ElectrumChainSource {
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				Ok(Ok(())) => return super::WalletSyncOutcome::new(Vec::new(), None),
+				// The pass it waited on emitted the events.
+				Ok(Ok(())) => return super::WalletSyncOutcome::skipped(),
 				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);

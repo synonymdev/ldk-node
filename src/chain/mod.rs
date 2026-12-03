@@ -55,7 +55,8 @@ pub(crate) enum OnchainSyncScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum OnchainTxEventKind {
 	Received,
-	Confirmed,
+	// Per block, so a confirmation in another block after a reorg is reported again.
+	Confirmed(bitcoin::BlockHash),
 	Reorged,
 	Replaced,
 }
@@ -85,11 +86,11 @@ impl EmittedTxEvents {
 		true
 	}
 
-	// Lets the event be emitted again, e.g. a confirmation after a reorg.
-	fn remove(&mut self, txid: Txid, kind: OnchainTxEventKind) {
-		if self.seen.remove(&(txid, kind)) {
-			self.order.retain(|entry| *entry != (txid, kind));
-		}
+	// Lets the transaction's events matching `kind` be emitted again, e.g. a confirmation after
+	// a reorg.
+	fn remove(&mut self, txid: Txid, kind: impl Fn(&OnchainTxEventKind) -> bool) {
+		self.seen.retain(|(t, k)| *t != txid || !kind(k));
+		self.order.retain(|(t, k)| *t != txid || !kind(k));
 	}
 }
 
@@ -98,22 +99,26 @@ impl EmittedTxEvents {
 struct SyncEventsState {
 	primary_synced: bool,
 	additional_synced: bool,
+	complete: bool,
 	emitted_tx_events: EmittedTxEvents,
 }
 
 impl SyncEventsState {
 	// Records a successful pass and returns whether it should emit `SyncCompleted`. It is only
-	// emitted once both the primary and the additional wallets have synced since start, so it
-	// always means every wallet has synced. A pass with no additional wallets emits it only when
-	// it is the one that completes the pair.
-	fn record_synced(&mut self, scope: OnchainSyncScope, skipped: bool) -> bool {
-		let was_complete = self.primary_synced && self.additional_synced;
+	// emitted once both the primary and the additional passes have succeeded since start and
+	// every current additional wallet has synced (one added at runtime may not have yet), so it
+	// always means every wallet has synced. A pass that synced nothing emits it only when it is
+	// the one that completes the set.
+	fn record_synced(
+		&mut self, scope: OnchainSyncScope, skipped: bool, additional_wallets_synced: bool,
+	) -> bool {
 		match scope {
 			OnchainSyncScope::Primary => self.primary_synced = true,
 			OnchainSyncScope::Additional => self.additional_synced = true,
 		}
-		let complete = self.primary_synced && self.additional_synced;
-		complete && (!skipped || !was_complete)
+		let was_complete = self.complete;
+		self.complete = self.primary_synced && self.additional_synced && additional_wallets_synced;
+		self.complete && (!skipped || !was_complete)
 	}
 }
 
@@ -245,7 +250,7 @@ async fn emit_evicted_transactions<L2: Deref>(
 {
 	for txid in evicted_txids {
 		// A rebroadcast of an evicted transaction is reported as received again.
-		emitted_tx_events.remove(txid, OnchainTxEventKind::Received);
+		emitted_tx_events.remove(txid, |kind| *kind == OnchainTxEventKind::Received);
 		if let Err(e) = event_queue.add_event(Event::OnchainTransactionEvicted { txid }).await {
 			log_error!(logger, "Failed to push evicted transaction event to queue: {}", e);
 		}
@@ -311,7 +316,8 @@ pub(super) struct WalletSyncOutcome {
 	pub(super) events: Vec<BdkWalletEvent>,
 	pub(super) evicted_txids: Vec<Txid>,
 	pub(super) error: Option<Error>,
-	// An additional pass with no additional wallets to sync.
+	// Nothing synced in this call: an additional pass with no additional wallets, or a call that
+	// waited on a pass already in flight.
 	pub(super) skipped: bool,
 }
 
@@ -484,12 +490,14 @@ mod sync_tests {
 	#[test]
 	fn sync_completed_waits_for_both_scopes() {
 		let mut state = SyncEventsState::default();
-		assert!(!state.record_synced(OnchainSyncScope::Primary, false));
-		// No additional wallets: the skipped pass completes the pair.
-		assert!(state.record_synced(OnchainSyncScope::Additional, true));
-		assert!(!state.record_synced(OnchainSyncScope::Additional, true));
-		assert!(state.record_synced(OnchainSyncScope::Primary, false));
-		assert!(state.record_synced(OnchainSyncScope::Additional, false));
+		assert!(!state.record_synced(OnchainSyncScope::Primary, false, true));
+		// No additional wallets: the skipped pass completes the set.
+		assert!(state.record_synced(OnchainSyncScope::Additional, true, true));
+		assert!(!state.record_synced(OnchainSyncScope::Additional, true, true));
+		assert!(state.record_synced(OnchainSyncScope::Primary, false, true));
+		// A wallet added at runtime holds the event back until it has synced.
+		assert!(!state.record_synced(OnchainSyncScope::Primary, false, false));
+		assert!(state.record_synced(OnchainSyncScope::Additional, false, true));
 	}
 
 	#[test]
@@ -498,9 +506,15 @@ mod sync_tests {
 		let mut emitted = EmittedTxEvents::default();
 		assert!(emitted.insert(txid, OnchainTxEventKind::Received));
 		assert!(!emitted.insert(txid, OnchainTxEventKind::Received));
-		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed));
-		emitted.remove(txid, OnchainTxEventKind::Confirmed);
-		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed));
+		let block = bitcoin::BlockHash::all_zeros();
+		let confirmed = OnchainTxEventKind::Confirmed(block);
+		assert!(emitted.insert(txid, confirmed));
+		assert!(!emitted.insert(txid, confirmed));
+		emitted.remove(txid, |kind| matches!(kind, OnchainTxEventKind::Confirmed(_)));
+		assert!(emitted.insert(txid, confirmed));
+		// A confirmation in another block is reported without an unconfirmed event in between.
+		let other_block = bitcoin::BlockHash::from_byte_array([1; 32]);
+		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed(other_block)));
 	}
 
 	#[test]
@@ -592,10 +606,11 @@ where
 					);
 					continue;
 				};
-				if !emitted_tx_events.insert(txid, OnchainTxEventKind::Confirmed) {
+				let confirmed = OnchainTxEventKind::Confirmed(block_time.block_id.hash);
+				if !emitted_tx_events.insert(txid, confirmed) {
 					continue;
 				}
-				emitted_tx_events.remove(txid, OnchainTxEventKind::Reorged);
+				emitted_tx_events.remove(txid, |kind| *kind == OnchainTxEventKind::Reorged);
 				let details = get_transaction_details(&txid, wallet, channel_manager)
 					.unwrap_or_else(|| {
 						log_error!(logger, "Transaction {} not found in wallet", txid);
@@ -631,7 +646,8 @@ where
 						if !emitted_tx_events.insert(txid, OnchainTxEventKind::Reorged) {
 							continue;
 						}
-						emitted_tx_events.remove(txid, OnchainTxEventKind::Confirmed);
+						emitted_tx_events
+							.remove(txid, |kind| matches!(kind, OnchainTxEventKind::Confirmed(_)));
 						// Transaction was previously confirmed but is now unconfirmed (reorg)
 						log_info!(
 							logger,
@@ -1045,6 +1061,25 @@ impl ChainSource {
 		Ok(())
 	}
 
+	// Whether every current additional wallet has synced: account-`0` types since their last
+	// persisted sync, derived accounts since registration.
+	fn additional_wallets_synced(&self, wallet: &Wallet) -> bool {
+		let (runtime_config, node_metrics) = match &self.kind {
+			ChainSourceKind::Esplora(es) => (&es.address_type_runtime_config, &es.node_metrics),
+			ChainSourceKind::Electrum(el) => (&el.address_type_runtime_config, &el.node_metrics),
+			ChainSourceKind::Bitcoind(_) => return true,
+		};
+		let accounts = runtime_config.read().unwrap().additional_wallet_accounts();
+		let node_metrics = node_metrics.read().unwrap();
+		accounts.into_iter().all(|account| {
+			if account.account_index == 0 {
+				node_metrics.get_wallet_sync_timestamp(account).is_some()
+			} else {
+				wallet.has_synced_derived_account(account)
+			}
+		})
+	}
+
 	fn config(&self) -> Option<&Arc<Config>> {
 		match &self.kind {
 			ChainSourceKind::Esplora(esplora_chain_source) => Some(&esplora_chain_source.config),
@@ -1273,7 +1308,12 @@ impl ChainSource {
 				} = esplora_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
 				let mut events_state = self.sync_events.lock().await;
 				if skipped {
-					if events_state.record_synced(scope, true) && emit_sync_completed {
+					if events_state.record_synced(
+						scope,
+						true,
+						self.additional_wallets_synced(&wallet),
+					) && emit_sync_completed
+					{
 						if let Some(event_queue) = event_queue {
 							emit_onchain_sync_completed(&wallet, event_queue).await?;
 						}
@@ -1307,7 +1347,11 @@ impl ChainSource {
 					return Err(error);
 				}
 
-				let sync_completed = events_state.record_synced(scope, false);
+				let sync_completed = events_state.record_synced(
+					scope,
+					false,
+					self.additional_wallets_synced(&wallet),
+				);
 				if let Some(event_queue) = event_queue {
 					if sync_completed && emit_sync_completed {
 						emit_onchain_sync_completed(&wallet, event_queue).await?;
@@ -1375,7 +1419,12 @@ impl ChainSource {
 				} = electrum_chain_source.sync_onchain_wallet(Arc::clone(&wallet), scope).await;
 				let mut events_state = self.sync_events.lock().await;
 				if skipped {
-					if events_state.record_synced(scope, true) && emit_sync_completed {
+					if events_state.record_synced(
+						scope,
+						true,
+						self.additional_wallets_synced(&wallet),
+					) && emit_sync_completed
+					{
 						if let Some(event_queue) = event_queue {
 							emit_onchain_sync_completed(&wallet, event_queue).await?;
 						}
@@ -1409,7 +1458,11 @@ impl ChainSource {
 					return Err(error);
 				}
 
-				let sync_completed = events_state.record_synced(scope, false);
+				let sync_completed = events_state.record_synced(
+					scope,
+					false,
+					self.additional_wallets_synced(&wallet),
+				);
 				if let Some(event_queue) = event_queue {
 					if sync_completed && emit_sync_completed {
 						emit_onchain_sync_completed(&wallet, event_queue).await?;
