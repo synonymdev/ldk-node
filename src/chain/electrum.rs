@@ -295,8 +295,7 @@ impl ElectrumChainSource {
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				// The pass it waited on emitted the events.
-				Ok(Ok(())) => return super::WalletSyncOutcome::skipped(),
+				Ok(Ok(())) => return super::WalletSyncOutcome::waited(),
 				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
@@ -549,7 +548,9 @@ impl ElectrumChainSource {
 			events: outcome.events,
 			evicted_txids: outcome.evicted_txids,
 			error: outcome.error,
+			synced_accounts: outcome.synced_accounts,
 			skipped: false,
+			waited: false,
 		})
 	}
 
@@ -911,11 +912,26 @@ impl ElectrumRuntimeClient {
 		// NAT may have dropped it meanwhile. Find out before the pass, and reconnect if so.
 		let client = Arc::clone(&connection.read().unwrap());
 		let electrum_client = Arc::clone(&client.electrum_client);
-		let ping = self.runtime_handle.spawn_blocking(move || electrum_client.ping()).await;
-		if let Ok(Err(e)) = ping {
-			if electrum_connection_broken(&e) {
-				log_info!(self.logger, "Additional wallets' Electrum connection was closed: {}", e);
-				let _ = self.reconnect_client(connection, &client).await;
+		// Bounded like a sync request: electrum-client retries a hung ping at its socket timeout.
+		let deadline = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
+		let ping = tokio::time::timeout(
+			deadline,
+			self.runtime_handle.spawn_blocking(move || electrum_client.ping()),
+		)
+		.await;
+		// Any failure counts: a ping that timed out on an idle connection means a hung one.
+		let failure = match ping {
+			Ok(Ok(Ok(_))) => None,
+			Ok(Ok(Err(e))) => Some(e.to_string()),
+			Ok(Err(e)) => Some(e.to_string()),
+			Err(_) => Some("timed out".to_owned()),
+		};
+		if let Some(e) = failure {
+			log_info!(self.logger, "Additional wallets' Electrum connection failed a ping: {}", e);
+			let reconnect =
+				tokio::time::timeout(deadline, self.reconnect_client(connection, &client));
+			if !matches!(reconnect.await, Ok(Ok(true))) {
+				return Err(Error::ConnectionFailed);
 			}
 		}
 		Ok(Arc::clone(connection))
@@ -1406,7 +1422,7 @@ mod tests {
 	use std::net::TcpListener;
 	use std::panic::{catch_unwind, AssertUnwindSafe};
 	use std::process::Command;
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 	use std::sync::mpsc::{self, sync_channel};
 	use std::thread;
 	use std::time::Instant;
@@ -1783,6 +1799,94 @@ mod tests {
 		assert!(!Arc::ptr_eq(&additional.read().unwrap(), &client.main_client()));
 		let again = runtime.block_on(client.additional_connection()).unwrap();
 		assert!(Arc::ptr_eq(&additional, &again));
+	}
+
+	const ANSWER_PINGS: u8 = 0;
+	const DROP_PINGS: u8 = 1;
+	const IGNORE_PINGS: u8 = 2;
+
+	// Answers every request, but drops the connection on a ping or leaves it unanswered as
+	// `ping_mode` says.
+	fn start_ping_server(ping_mode: Arc<AtomicU8>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("tcp://{}", listener.local_addr().unwrap());
+		thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(stream) = stream else { return };
+				let ping_mode = Arc::clone(&ping_mode);
+				thread::spawn(move || {
+					let mut writer = stream.try_clone().unwrap();
+					let mut reader = BufReader::new(stream);
+					let mut line = String::new();
+					while reader.read_line(&mut line).unwrap_or(0) > 0 {
+						let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+						line.clear();
+						if request["method"] == "server.ping" {
+							match ping_mode.load(Ordering::SeqCst) {
+								DROP_PINGS => return,
+								IGNORE_PINGS => continue,
+								_ => {},
+							}
+						}
+						let response = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": null });
+						if writeln!(writer, "{}", response).is_err() {
+							return;
+						}
+					}
+				});
+			}
+		});
+		url
+	}
+
+	fn ping_server_client(url: String, runtime: &Runtime) -> ElectrumRuntimeClient {
+		let logger = Arc::new(Logger::new_log_facade());
+		ElectrumRuntimeClient::new(
+			url,
+			runtime.handle().clone(),
+			Arc::new(Config::default()),
+			logger,
+			2,
+		)
+		.unwrap()
+	}
+
+	#[test]
+	fn additional_connection_reconnects_after_a_failed_ping() {
+		let ping_mode = Arc::new(AtomicU8::new(ANSWER_PINGS));
+		let runtime = Runtime::new(Arc::new(Logger::new_log_facade())).unwrap();
+		let client = ping_server_client(start_ping_server(Arc::clone(&ping_mode)), &runtime);
+		let connection = runtime.block_on(client.additional_connection()).unwrap();
+
+		// A dropped connection, then a hung one whose ping times out: both get replaced,
+		// electrum-client's own retries failing too.
+		for failure in [DROP_PINGS, IGNORE_PINGS] {
+			let before = Arc::clone(&connection.read().unwrap());
+			ping_mode.store(failure, Ordering::SeqCst);
+			let again = runtime.block_on(client.additional_connection()).unwrap();
+			ping_mode.store(ANSWER_PINGS, Ordering::SeqCst);
+
+			assert!(Arc::ptr_eq(&connection, &again));
+			let replaced = Arc::clone(&again.read().unwrap());
+			assert!(!Arc::ptr_eq(&before, &replaced));
+			assert!(replaced.electrum_client.ping().is_ok());
+		}
+	}
+
+	#[test]
+	fn additional_pass_fails_when_its_connection_cannot_be_replaced() {
+		let ping_mode = Arc::new(AtomicU8::new(ANSWER_PINGS));
+		let runtime = Runtime::new(Arc::new(Logger::new_log_facade())).unwrap();
+		let mut client = ping_server_client(start_ping_server(Arc::clone(&ping_mode)), &runtime);
+		runtime.block_on(client.additional_connection()).unwrap();
+
+		ping_mode.store(DROP_PINGS, Ordering::SeqCst);
+		client.connect_main =
+			Arc::new(|| Err(ElectrumError::IOError(std::io::ErrorKind::ConnectionRefused.into())));
+		assert_eq!(
+			runtime.block_on(client.additional_connection()).err(),
+			Some(Error::ConnectionFailed)
+		);
 	}
 
 	#[test]

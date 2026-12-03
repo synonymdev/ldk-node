@@ -604,6 +604,7 @@ enum SyncType {
 	"OnchainWallet",
 	"LightningWallet",
 	"FeeRateCache",
+	"AdditionalOnchainWallets",
 };
 
 [Enum]

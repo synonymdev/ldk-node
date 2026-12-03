@@ -314,6 +314,18 @@ impl Wallet {
 		self.inner.lock().unwrap().transaction_confirmations()
 	}
 
+	/// The oldest tip among the primary wallet (`primary`) or among the additional wallets.
+	pub(crate) fn scope_tip_height(&self, primary: bool) -> Option<u32> {
+		let locked_wallet = self.inner.lock().unwrap();
+		let primary_key = locked_wallet.primary_key();
+		locked_wallet
+			.chain_tips_by_key()
+			.into_iter()
+			.filter(|(key, _, _)| (*key == primary_key) == primary)
+			.map(|(_, _, height)| height)
+			.min()
+	}
+
 	pub(crate) fn current_best_block(&self) -> BestBlock {
 		let (block_hash, height) = self.inner.lock().unwrap().current_best_block();
 		BestBlock { block_hash, height }
@@ -1099,33 +1111,28 @@ impl Wallet {
 				}
 
 				let id = PaymentId(txid.to_byte_array());
-				let (payment_status, confirmation_status) =
-					if let Some(anchor) = transaction_confirmations.get(&txid).copied() {
-						let confirmation_height = anchor.block_id.height;
-						// Depth on the wallets tracking the transaction: the others may sync on
-						// a longer interval, and their older tip must not hold its payment back.
-						let cur_height = locked_wallet
-							.wallets()
-							.values()
-							.filter(|wallet| wallet.get_tx(txid).is_some())
-							.map(|wallet| wallet.latest_checkpoint().height())
-							.min()
-							.unwrap_or(cur_height);
-						let payment_status =
-							if cur_height >= confirmation_height + ANTI_REORG_DELAY - 1 {
-								PaymentStatus::Succeeded
-							} else {
-								PaymentStatus::Pending
-							};
-						let confirmation_status = ConfirmationStatus::Confirmed {
-							block_hash: anchor.block_id.hash,
-							height: confirmation_height,
-							timestamp: anchor.confirmation_time,
-						};
-						(payment_status, confirmation_status)
+				let (payment_status, confirmation_status) = if let Some(anchor) =
+					transaction_confirmations.get(&txid).copied()
+				{
+					let confirmation_height = anchor.block_id.height;
+					// Depth on the wallets tracking the transaction: the others may sync on
+					// a longer interval, and their older tip must not hold its payment back.
+					let cur_height = locked_wallet.tip_height_for_tx(txid).unwrap_or(cur_height);
+					let payment_status = if cur_height >= confirmation_height + ANTI_REORG_DELAY - 1
+					{
+						PaymentStatus::Succeeded
 					} else {
-						(PaymentStatus::Pending, ConfirmationStatus::Unconfirmed)
+						PaymentStatus::Pending
 					};
+					let confirmation_status = ConfirmationStatus::Confirmed {
+						block_hash: anchor.block_id.hash,
+						height: confirmation_height,
+						timestamp: anchor.confirmation_time,
+					};
+					(payment_status, confirmation_status)
+				} else {
+					(PaymentStatus::Pending, ConfirmationStatus::Unconfirmed)
+				};
 				// TODO: It would be great to introduce additional variants for
 				// `ChannelFunding` and `ChannelClosing`. For the former, we could just
 				// take a reference to `ChannelManager` here and check against

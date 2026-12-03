@@ -130,8 +130,7 @@ impl EsploraChainSource {
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				// The pass it waited on emitted the events.
-				Ok(Ok(())) => return super::WalletSyncOutcome::skipped(),
+				Ok(Ok(())) => return super::WalletSyncOutcome::waited(),
 				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
@@ -379,7 +378,9 @@ impl EsploraChainSource {
 			events: outcome.events,
 			evicted_txids: outcome.evicted_txids,
 			error: outcome.error,
+			synced_accounts: outcome.synced_accounts,
 			skipped: false,
+			waited: false,
 		})
 	}
 

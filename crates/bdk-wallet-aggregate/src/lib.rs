@@ -506,6 +506,16 @@ where
 		Ok(wallet.transactions().map(|wtx| wtx.tx_node.txid).collect())
 	}
 
+	/// The oldest tip height across the wallets tracking a transaction, for its confirmation
+	/// depth: wallets that may sync on a longer interval, and do not track it, never hold it back.
+	pub fn tip_height_for_tx(&self, txid: Txid) -> Option<u32> {
+		self.wallets
+			.values()
+			.filter(|wallet| wallet.get_tx(txid).is_some())
+			.map(|wallet| wallet.latest_checkpoint().height())
+			.min()
+	}
+
 	/// A Listen-oriented aggregate tip: the oldest height across wallets.
 	///
 	/// When multiple wallets share that minimum height but disagree on the hash (fork), pick the
@@ -1860,6 +1870,57 @@ mod tests {
 	fn witness_v2_40_byte_recipient_script() -> ScriptBuf {
 		let program = bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[0; 40]).unwrap();
 		ScriptBuf::new_witness_program(&program)
+	}
+
+	#[test]
+	fn sent_and_received_counts_wallets_that_have_not_synced_the_tx() {
+		let mut primary = create_empty_wallet(&mut NoopPersister);
+		let mut secondary =
+			create_empty_wallet_from_xprv(&mut NoopPersister, test_xprv_from_byte(7));
+		let primary_script = primary.reveal_next_address(KeychainKind::External).script_pubkey();
+		let secondary_script =
+			secondary.reveal_next_address(KeychainKind::External).script_pubkey();
+		let tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::blockdata::locktime::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![
+				TxOut { value: Amount::from_sat(100_000), script_pubkey: primary_script },
+				TxOut { value: Amount::from_sat(50_000), script_pubkey: secondary_script },
+			],
+		};
+		// Only the primary has synced the transaction so far.
+		primary.apply_unconfirmed_txs([(tx.clone(), 0)]);
+		let aggregate =
+			AggregateWallet::new(primary, NoopPersister, 0u8, vec![(1, secondary, NoopPersister)]);
+
+		assert_eq!(aggregate.sent_and_received(tx.compute_txid()), Some((0, 150_000)));
+	}
+
+	#[test]
+	fn tx_tip_height_ignores_wallets_not_tracking_it() {
+		let mut primary = create_empty_wallet(&mut NoopPersister);
+		let funding_tx = fund_wallet(&mut primary, Amount::from_sat(10_000), 0x01);
+		let tip = primary
+			.latest_checkpoint()
+			.push(bdk_chain::BlockId {
+				height: 10,
+				hash: bitcoin::BlockHash::from_byte_array([10; 32]),
+			})
+			.unwrap();
+		primary
+			.apply_update(bdk_wallet::Update { chain: Some(tip), ..Default::default() })
+			.unwrap();
+		let secondary = create_empty_wallet_from_xprv(&mut NoopPersister, test_xprv_from_byte(7));
+		let aggregate =
+			AggregateWallet::new(primary, NoopPersister, 0u8, vec![(1, secondary, NoopPersister)]);
+
+		assert_eq!(aggregate.current_best_block().1, 0);
+		assert_eq!(aggregate.tip_height_for_tx(funding_tx.compute_txid()), Some(10));
+		assert_eq!(aggregate.tip_height_for_tx(Txid::from_byte_array([3; 32])), None);
 	}
 
 	#[test]
