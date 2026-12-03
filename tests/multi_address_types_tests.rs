@@ -3702,7 +3702,7 @@ mod derived_accounts {
 		OnchainWalletAccountConfig,
 	};
 	use ldk_node::payment::KeychainKind;
-	use ldk_node::{Builder, NodeError, RuntimeSyncIntervals};
+	use ldk_node::{Builder, Event, NodeError, RuntimeSyncIntervals, SyncType};
 
 	use crate::common::{
 		distribute_funds_unconfirmed, generate_blocks_and_wait, invalidate_blocks, open_channel,
@@ -4167,11 +4167,32 @@ mod derived_accounts {
 			}
 			builder.set_log_facade_logger();
 			let node = builder.build().unwrap();
-			node.start().unwrap();
-
 			let xpub =
 				node.export_onchain_wallet_account_xpub(AddressType::NativeSegwit, 1).unwrap();
 			node.add_onchain_wallet_account(AddressType::NativeSegwit, 1, xpub).unwrap();
+			node.start().unwrap();
+
+			// Funds go out only after the derived account's startup pass, so it stays empty
+			// until its next interval.
+			let mut startup_pass_done = false;
+			for _ in 0..60 {
+				while let Some(event) = node.next_event() {
+					node.event_handled().unwrap();
+					if let Event::SyncCompleted {
+						sync_type: SyncType::AdditionalOnchainWallets,
+						..
+					} = event
+					{
+						startup_pass_done = true;
+					}
+				}
+				if startup_pass_done {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(500)).await;
+			}
+			assert!(startup_pass_done, "no startup pass for the derived account");
+
 			let primary_address = node.onchain_payment().new_address().unwrap();
 			let derived_address = node
 				.onchain_payment()
