@@ -4,7 +4,7 @@
 import PackageDescription
 
 let tag = "v0.7.0-rc.86"
-let checksum = "44db27159f11fad86940a9d0679e1eb80646748f2c9d9efa4073f0ba98c1c62a"
+let checksum = "1976014269774886356919d2b3bf749c51c487cbba15925dbe8a513f11ab4b52"
 let url = "https://github.com/synonymdev/ldk-node/releases/download/\(tag)/LDKNodeFFI.xcframework.zip"
 
 let package = Package(
