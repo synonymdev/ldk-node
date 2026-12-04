@@ -1,7 +1,8 @@
-# 0.7.0-rc.90 (Synonym Fork)
+# 0.7.0-rc.91 (Synonym Fork)
 
 ## Bug Fixes
 
+- An on-chain send from a monitored address type whose change went to the primary is now reported as a send, not as receiving its change, when the primary syncs first, such as after a restore.
 - An on-chain send that a sync reads as its own change, because the wallet it spent from is not loaded, now keeps its amount and fee instead of showing the change amount with no fee.
 - Fixed an additional wallets' sync pass hanging for up to its full deadline, and `sync_wallets` waiting with it, after a primary address type change: additional wallets now sync one after another on their Electrum connection, each within its own deadline.
 - Fixed `sync_wallets` never returning, and background wallet, Lightning and fee syncs stopping with it, on VSS-backed nodes: a sync VSS call made beside another pending sync step no longer takes that step's wakeup.
