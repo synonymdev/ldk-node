@@ -400,6 +400,24 @@ impl VssStore {
 	}
 }
 
+/// Runs `fut` on the store's runtime and waits for it on this thread, on a std channel rather than
+/// with `Handle::block_on`. Sync calls are made from async code on caller threads (e.g. a node
+/// metrics write while `Node::sync_wallets` blocks on its passes); a nested `block_on` there shares
+/// the thread's tokio parker with the outer one and can take the wakeup meant for a future beside
+/// it, which then never runs again.
+fn block_on_store_runtime<T: Send + 'static>(
+	runtime: &StoreRuntime, fut: impl Future<Output = io::Result<T>> + Send + 'static,
+) -> io::Result<T> {
+	tokio::task::block_in_place(move || {
+		let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+		runtime.spawn(async move {
+			let _ = result_tx.send(fut.await);
+		});
+		result_rx.recv()
+	})
+	.unwrap_or_else(|_| Err(Error::new(ErrorKind::Other, "VSS runtime task failed")))
+}
+
 impl KVStoreSync for VssStore {
 	fn read(
 		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
@@ -416,7 +434,7 @@ impl KVStoreSync for VssStore {
 		let fut = async move {
 			inner.read_internal(&inner.client, primary_namespace, secondary_namespace, key).await
 		};
-		tokio::task::block_in_place(move || internal_runtime.handle().block_on(fut))
+		block_on_store_runtime(internal_runtime, fut)
 	}
 
 	fn write(
@@ -450,7 +468,7 @@ impl KVStoreSync for VssStore {
 				)
 				.await
 		};
-		tokio::task::block_in_place(move || internal_runtime.handle().block_on(fut))
+		block_on_store_runtime(internal_runtime, fut)
 	}
 
 	fn remove(
@@ -487,7 +505,7 @@ impl KVStoreSync for VssStore {
 			internal_runtime.spawn(async { fut.await });
 			Ok(())
 		} else {
-			tokio::task::block_in_place(move || internal_runtime.handle().block_on(fut))
+			block_on_store_runtime(internal_runtime, fut)
 		}
 	}
 
@@ -503,7 +521,7 @@ impl KVStoreSync for VssStore {
 		let fut = async move {
 			inner.list_internal(&inner.client, primary_namespace, secondary_namespace).await
 		};
-		tokio::task::block_in_place(move || internal_runtime.handle().block_on(fut))
+		block_on_store_runtime(internal_runtime, fut)
 	}
 }
 
@@ -1663,6 +1681,11 @@ mod connection_tests {
 
 	/// Serves an empty VSS store over plain HTTP and counts the connections it accepts.
 	fn serve_empty_store() -> (String, Arc<AtomicUsize>) {
+		serve_store(Duration::ZERO)
+	}
+
+	/// Like [`serve_empty_store`], answering each write only after `write_delay`.
+	fn serve_store(write_delay: Duration) -> (String, Arc<AtomicUsize>) {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}", listener.local_addr().unwrap());
 		let connections = Arc::new(AtomicUsize::new(0));
@@ -1671,13 +1694,13 @@ mod connection_tests {
 			for stream in listener.incoming() {
 				let stream = stream.unwrap();
 				counted.fetch_add(1, Ordering::SeqCst);
-				std::thread::spawn(move || serve_connection(stream));
+				std::thread::spawn(move || serve_connection(stream, write_delay));
 			}
 		});
 		(url, connections)
 	}
 
-	fn serve_connection(stream: std::net::TcpStream) {
+	fn serve_connection(stream: std::net::TcpStream, write_delay: Duration) {
 		let mut reader = BufReader::new(stream.try_clone().unwrap());
 		let mut stream = stream;
 		loop {
@@ -1715,6 +1738,7 @@ mod connection_tests {
 				};
 				("200 OK", list.encode_to_vec())
 			} else {
+				std::thread::sleep(write_delay);
 				("200 OK", vec![])
 			};
 			let head = format!("HTTP/1.1 {}\r\nContent-Length: {}\r\n\r\n", status, response.len());
@@ -1740,5 +1764,53 @@ mod connection_tests {
 		KVStore::read(&store, "monitors", "", "missing").await.unwrap_err();
 		KVStore::write(&store, "monitors", "", "monitor", vec![2]).await.unwrap();
 		assert_eq!(connections.load(Ordering::SeqCst), 1);
+	}
+
+	// A sync call made from async code on a caller thread, e.g. a node metrics write while
+	// `Node::sync_wallets` blocks on its passes, must not swallow the wakeup of a future it runs
+	// next to, which would then never be polled again.
+	#[test]
+	fn sync_call_keeps_the_wakeups_of_the_futures_beside_it() {
+		let (url, _) = serve_store(Duration::from_millis(300));
+		let mut vss_seed = [0u8; 32];
+		rand::rng().fill_bytes(&mut vss_seed);
+		let headers = Arc::new(FixedHeaders::new(HashMap::new()));
+		let logger = Arc::new(Logger::new_log_facade());
+		let store = VssStore::new(url, "store".to_string(), vss_seed, headers, logger).unwrap();
+		let node_runtime =
+			tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+		let (done_tx, done_rx) = std::sync::mpsc::channel();
+		let handle = node_runtime.handle().clone();
+		std::thread::spawn(move || {
+			// The timer fires while the write below still waits on the server.
+			let mut woken = std::pin::pin!({
+				let _runtime = handle.enter();
+				tokio::time::sleep(Duration::from_millis(50))
+			});
+			let mut write =
+				std::pin::pin!(async { KVStoreSync::write(&store, "ns", "", "key", vec![1]) });
+			// Polls the timer first, then the write, as two futures joined in one task are.
+			let (mut timer_done, mut write_done) = (false, false);
+			handle.block_on(std::future::poll_fn(|cx| {
+				timer_done = timer_done || woken.as_mut().poll(cx).is_ready();
+				if !write_done {
+					if let std::task::Poll::Ready(res) = write.as_mut().poll(cx) {
+						res.unwrap();
+						write_done = true;
+					}
+				}
+				if timer_done && write_done {
+					std::task::Poll::Ready(())
+				} else {
+					std::task::Poll::Pending
+				}
+			}));
+			done_tx.send(()).unwrap();
+		});
+		assert!(
+			done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+			"the timer's wakeup was lost during the sync write"
+		);
 	}
 }
