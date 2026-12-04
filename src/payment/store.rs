@@ -260,11 +260,18 @@ impl StorableObject for PaymentDetails {
 			}
 		}
 
-		if let Some(amount_opt) = update.amount_msat {
+		// Direction can change for onchain payments as wallets sync; never downgrade from
+		// Outbound since a pure receive always has sent=0 and can never compute as Outbound.
+		// A downgrade means a wallet the send spent from is not loaded, so its amount and fee are
+		// wrong too: keep them.
+		let downgrade = self.direction == PaymentDirection::Outbound
+			&& update.direction == Some(PaymentDirection::Inbound);
+
+		if let Some(amount_opt) = update.amount_msat.filter(|_| !downgrade) {
 			update_if_necessary!(self.amount_msat, amount_opt);
 		}
 
-		if let Some(fee_paid_msat_opt) = update.fee_paid_msat {
+		if let Some(fee_paid_msat_opt) = update.fee_paid_msat.filter(|_| !downgrade) {
 			update_if_necessary!(self.fee_paid_msat, fee_paid_msat_opt);
 		}
 
@@ -293,14 +300,8 @@ impl StorableObject for PaymentDetails {
 			}
 		}
 
-		// Direction can change for onchain payments as wallets sync; never downgrade from
-		// Outbound since a pure receive always has sent=0 and can never compute as Outbound.
-		if let Some(direction) = update.direction {
-			let downgrade = self.direction == PaymentDirection::Outbound
-				&& direction == PaymentDirection::Inbound;
-			if !downgrade {
-				update_if_necessary!(self.direction, direction);
-			}
+		if let Some(direction) = update.direction.filter(|_| !downgrade) {
+			update_if_necessary!(self.direction, direction);
 		}
 
 		if updated {
@@ -861,5 +862,33 @@ mod tests {
 		update.amount_msat = Some(Some(1_000 * 1000));
 		payment.update(&update);
 		assert_eq!(payment.direction, PaymentDirection::Outbound);
+	}
+
+	#[test]
+	fn suppressed_outbound_downgrade_keeps_amount_and_fee() {
+		let txid = Txid::from_slice(&[3u8; 32]).unwrap();
+		let id = PaymentId(txid.to_byte_array());
+		let kind = PaymentKind::Onchain { txid, status: ConfirmationStatus::Unconfirmed };
+		let mut stored = PaymentDetails::new(
+			id,
+			kind.clone(),
+			Some(10_000 * 1000),
+			Some(1_000 * 1000),
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
+		// What a resync builds while the wallet the send spent from is unloaded: the primary's change.
+		let recomputed = PaymentDetails::new(
+			id,
+			kind,
+			Some(89_000 * 1000),
+			Some(0),
+			PaymentDirection::Inbound,
+			PaymentStatus::Pending,
+		);
+		assert!(!stored.update(&recomputed.to_update()));
+		assert_eq!(stored.direction, PaymentDirection::Outbound);
+		assert_eq!(stored.amount_msat, Some(10_000 * 1000));
+		assert_eq!(stored.fee_paid_msat, Some(1_000 * 1000));
 	}
 }
