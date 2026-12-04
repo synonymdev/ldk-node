@@ -1,4 +1,4 @@
-# 0.7.0-rc.88 (Synonym Fork)
+# 0.7.0-rc.89 (Synonym Fork)
 
 ## Bug Fixes
 
