@@ -1,7 +1,8 @@
-# 0.7.0-rc.87 (Synonym Fork)
+# 0.7.0-rc.88 (Synonym Fork)
 
 ## Bug Fixes
 
+- Fixed an additional wallets' sync pass hanging for up to its full deadline, and `sync_wallets` waiting with it, after a primary address type change: additional wallets now sync one after another on their Electrum connection, each within its own deadline.
 - Fixed `sync_wallets` never returning, and background wallet, Lightning and fee syncs stopping with it, on VSS-backed nodes: a sync VSS call made beside another pending sync step no longer takes that step's wakeup.
 - Fixed slow node starts on mobile networks since 0.7.0-rc.82: VSS writes reuse the connection the store's reads opened instead of opening a new one.
 - A panic in the mobile bindings no longer aborts the app: exports return an error, every running node stops processing and persisting, and a node built before the panic fails to start with `PersistenceFailed`, so build a new one.
