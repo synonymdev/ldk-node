@@ -9,7 +9,7 @@ mod bitcoind;
 mod electrum;
 mod esplora;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,18 +64,20 @@ enum OnchainTxEventKind {
 const MAX_EMITTED_TX_EVENTS: usize = 1000;
 
 // A transaction paying both the primary and an additional wallet shows up in both passes, so
-// wallet events are deduplicated across passes, not per pass. Bounded: the oldest go first.
+// wallet events are deduplicated across passes, not per pass. An event is emitted again when its
+// amount changed, e.g. once the wallet that funded a send syncs the coin it spent. Bounded: the
+// oldest go first.
 #[derive(Default)]
 struct EmittedTxEvents {
-	seen: HashSet<(Txid, OnchainTxEventKind)>,
+	seen: HashMap<(Txid, OnchainTxEventKind), i64>,
 	order: VecDeque<(Txid, OnchainTxEventKind)>,
 }
 
 impl EmittedTxEvents {
-	// Returns `false` if the event was already emitted.
-	fn insert(&mut self, txid: Txid, kind: OnchainTxEventKind) -> bool {
-		if !self.seen.insert((txid, kind)) {
-			return false;
+	// Returns `false` if the event was already emitted with this amount.
+	fn insert(&mut self, txid: Txid, kind: OnchainTxEventKind, amount_sats: i64) -> bool {
+		if let Some(emitted_amount) = self.seen.insert((txid, kind), amount_sats) {
+			return emitted_amount != amount_sats;
 		}
 		self.order.push_back((txid, kind));
 		if self.order.len() > MAX_EMITTED_TX_EVENTS {
@@ -89,7 +91,7 @@ impl EmittedTxEvents {
 	// Lets the transaction's events matching `kind` be emitted again, e.g. a confirmation after
 	// a reorg.
 	fn remove(&mut self, txid: Txid, kind: impl Fn(&OnchainTxEventKind) -> bool) {
-		self.seen.retain(|(t, k)| *t != txid || !kind(k));
+		self.seen.retain(|(t, k), _| *t != txid || !kind(k));
 		self.order.retain(|(t, k)| *t != txid || !kind(k));
 	}
 }
@@ -670,17 +672,29 @@ mod sync_tests {
 	fn tx_events_dedupe_across_passes_until_reorg() {
 		let txid = Txid::all_zeros();
 		let mut emitted = EmittedTxEvents::default();
-		assert!(emitted.insert(txid, OnchainTxEventKind::Received));
-		assert!(!emitted.insert(txid, OnchainTxEventKind::Received));
+		assert!(emitted.insert(txid, OnchainTxEventKind::Received, 5));
+		assert!(!emitted.insert(txid, OnchainTxEventKind::Received, 5));
 		let block = bitcoin::BlockHash::all_zeros();
 		let confirmed = OnchainTxEventKind::Confirmed(block);
-		assert!(emitted.insert(txid, confirmed));
-		assert!(!emitted.insert(txid, confirmed));
+		assert!(emitted.insert(txid, confirmed, 5));
+		assert!(!emitted.insert(txid, confirmed, 5));
 		emitted.remove(txid, |kind| matches!(kind, OnchainTxEventKind::Confirmed(_)));
-		assert!(emitted.insert(txid, confirmed));
+		assert!(emitted.insert(txid, confirmed, 5));
 		// A confirmation in another block is reported without an unconfirmed event in between.
 		let other_block = bitcoin::BlockHash::from_byte_array([1; 32]);
-		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed(other_block)));
+		assert!(emitted.insert(txid, OnchainTxEventKind::Confirmed(other_block), 5));
+	}
+
+	#[test]
+	fn tx_event_is_emitted_again_when_its_amount_changes() {
+		let txid = Txid::all_zeros();
+		let confirmed = OnchainTxEventKind::Confirmed(bitcoin::BlockHash::all_zeros());
+		let mut emitted = EmittedTxEvents::default();
+		// Only the change was known when the primary pass emitted the send.
+		assert!(emitted.insert(txid, confirmed, 69_867));
+		// The funding wallet synced the spent coin, so the send is reported with its amount.
+		assert!(emitted.insert(txid, confirmed, -30_133));
+		assert!(!emitted.insert(txid, confirmed, -30_133));
 	}
 
 	#[test]
@@ -773,11 +787,6 @@ where
 					);
 					continue;
 				};
-				let confirmed = OnchainTxEventKind::Confirmed(block_time.block_id.hash);
-				if !emitted_tx_events.insert(txid, confirmed) {
-					continue;
-				}
-				emitted_tx_events.remove(txid, |kind| *kind == OnchainTxEventKind::Reorged);
 				let details = get_transaction_details(&txid, wallet, channel_manager)
 					.unwrap_or_else(|| {
 						log_error!(logger, "Transaction {} not found in wallet", txid);
@@ -787,6 +796,11 @@ where
 							outputs: Vec::new(),
 						}
 					});
+				let confirmed = OnchainTxEventKind::Confirmed(block_time.block_id.hash);
+				if !emitted_tx_events.insert(txid, confirmed, details.amount_sats) {
+					continue;
+				}
+				emitted_tx_events.remove(txid, |kind| *kind == OnchainTxEventKind::Reorged);
 
 				log_info!(
 					logger,
@@ -810,7 +824,7 @@ where
 			BdkWalletEvent::TxUnconfirmed { txid, old_block_time, .. } => {
 				match old_block_time {
 					Some(_) => {
-						if !emitted_tx_events.insert(txid, OnchainTxEventKind::Reorged) {
+						if !emitted_tx_events.insert(txid, OnchainTxEventKind::Reorged, 0) {
 							continue;
 						}
 						emitted_tx_events
@@ -828,9 +842,6 @@ where
 						})?;
 					},
 					None => {
-						if !emitted_tx_events.insert(txid, OnchainTxEventKind::Received) {
-							continue;
-						}
 						// New unconfirmed transaction detected in mempool
 						let details = get_transaction_details(&txid, wallet, channel_manager)
 							.unwrap_or_else(|| {
@@ -841,6 +852,13 @@ where
 									outputs: Vec::new(),
 								}
 							});
+						if !emitted_tx_events.insert(
+							txid,
+							OnchainTxEventKind::Received,
+							details.amount_sats,
+						) {
+							continue;
+						}
 
 						log_info!(
 							logger,
@@ -869,7 +887,7 @@ where
 				// We don't emit an event for chain tip changes as this is too noisy
 			},
 			BdkWalletEvent::TxReplaced { txid, conflicts, .. } => {
-				if !emitted_tx_events.insert(txid, OnchainTxEventKind::Replaced) {
+				if !emitted_tx_events.insert(txid, OnchainTxEventKind::Replaced, 0) {
 					continue;
 				}
 				let conflict_txids: Vec<Txid> =

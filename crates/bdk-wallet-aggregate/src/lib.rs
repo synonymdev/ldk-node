@@ -384,16 +384,31 @@ where
 	/// Aggregated sent and received amounts for a transaction across all wallets.
 	///
 	/// Counts every wallet whose outputs the transaction pays or spends, including one that has
-	/// not synced the transaction yet, so the amount is complete while wallets sync apart.
+	/// not synced the transaction yet, so the amount is complete while wallets sync apart. An
+	/// input counts as sent when any wallet holds its previous output (a synced wallet also keeps
+	/// the previous outputs of what it fetched) and any wallet owns that output's script, so a
+	/// spend from a wallet that has not synced its coin yet still reads as a spend.
 	pub fn sent_and_received(&self, txid: Txid) -> Option<(u64, u64)> {
 		let tx = self.find_tx(txid)?;
-		let mut total_sent = 0u64;
-		let mut total_received = 0u64;
-		for wallet in self.wallets.values() {
-			let (sent, received) = wallet.sent_and_received(&tx);
-			total_sent += sent.to_sat();
-			total_received += received.to_sat();
-		}
+		let is_mine =
+			|script: &ScriptBuf| self.wallets.values().any(|wallet| wallet.is_mine(script.clone()));
+		let total_sent = tx
+			.input
+			.iter()
+			.filter_map(|txin| {
+				self.wallets
+					.values()
+					.find_map(|wallet| wallet.tx_graph().get_txout(txin.previous_output).cloned())
+			})
+			.filter(|prevout| is_mine(&prevout.script_pubkey))
+			.map(|prevout| prevout.value.to_sat())
+			.sum();
+		let total_received = tx
+			.output
+			.iter()
+			.filter(|output| is_mine(&output.script_pubkey))
+			.map(|output| output.value.to_sat())
+			.sum();
 		Some((total_sent, total_received))
 	}
 
@@ -1898,6 +1913,37 @@ mod tests {
 			AggregateWallet::new(primary, NoopPersister, 0u8, vec![(1, secondary, NoopPersister)]);
 
 		assert_eq!(aggregate.sent_and_received(tx.compute_txid()), Some((0, 150_000)));
+	}
+
+	#[test]
+	fn sent_and_received_counts_a_spend_from_a_wallet_that_has_not_synced_its_coin() {
+		let mut primary = create_empty_wallet(&mut NoopPersister);
+		let mut secondary =
+			create_empty_wallet_from_xprv(&mut NoopPersister, test_xprv_from_byte(7));
+		let change_script = primary.reveal_next_address(KeychainKind::Internal).script_pubkey();
+		let secondary_script =
+			secondary.reveal_next_address(KeychainKind::External).script_pubkey();
+		let coin = OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 };
+		let tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::blockdata::locktime::absolute::LockTime::ZERO,
+			input: vec![TxIn { previous_output: coin, ..Default::default() }],
+			output: vec![
+				TxOut { value: Amount::from_sat(30_000), script_pubkey: p2tr_recipient_script() },
+				TxOut { value: Amount::from_sat(69_867), script_pubkey: change_script },
+			],
+		};
+		// The primary synced the spend and fetched its previous output, which pays the
+		// secondary. The secondary has not synced that coin yet.
+		primary.insert_txout(
+			coin,
+			TxOut { value: Amount::from_sat(100_000), script_pubkey: secondary_script },
+		);
+		primary.apply_unconfirmed_txs([(tx.clone(), 0)]);
+		let aggregate =
+			AggregateWallet::new(primary, NoopPersister, 0u8, vec![(1, secondary, NoopPersister)]);
+
+		assert_eq!(aggregate.sent_and_received(tx.compute_txid()), Some((100_000, 69_867)));
 	}
 
 	#[test]
