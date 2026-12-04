@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "ldk-node"
-version = "0.7.0-rc.87"
+version = "0.7.0-rc.88"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
