@@ -211,6 +211,43 @@ fn additional_wallet_sync_timeout(
 	}
 }
 
+/// Syncs the additional wallets one after another on their connection. electrum-client can lose
+/// the wakeup of a call that overlaps another on the same connection, leaving it to wait until a
+/// later call reads its response, and nothing else uses this connection. The server answers a
+/// connection's requests in order anyway, so each wallet keeps its own deadline.
+///
+/// After a wallet times out, its abandoned call still runs on the client it used, so the
+/// connection is replaced before the next wallet, or the next pass, uses it. If it cannot be
+/// replaced, the remaining wallets fail with [`Error::ConnectionFailed`] without being synced.
+async fn sync_additional_wallets_in_turn<A, Q, U, C, S, SF, R, RF>(
+	requests: impl IntoIterator<Item = (A, Q)>, current_client: impl Fn() -> Arc<C>,
+	mut sync_one: S, mut replace: R,
+) -> Vec<(A, Result<U, Error>)>
+where
+	S: FnMut(A, Q, Arc<C>) -> SF,
+	SF: std::future::Future<Output = Result<U, Error>>,
+	R: FnMut(Arc<C>) -> RF,
+	RF: std::future::Future<Output = bool>,
+	A: Copy,
+{
+	let mut results = Vec::new();
+	let mut requests = requests.into_iter();
+	while let Some((wallet_account, sync_req)) = requests.next() {
+		// One snapshot per wallet: the client that runs the call is the one replaced on timeout.
+		let client_used = current_client();
+		let result = sync_one(wallet_account, sync_req, Arc::clone(&client_used)).await;
+		let timed_out = matches!(result, Err(Error::WalletOperationTimeout));
+		results.push((wallet_account, result));
+		if timed_out && !replace(client_used).await {
+			for (wallet_account, _) in requests.by_ref() {
+				results.push((wallet_account, Err(Error::ConnectionFailed)));
+			}
+			break;
+		}
+	}
+	results
+}
+
 pub(super) struct ElectrumChainSource {
 	server_url: String,
 	pub(super) sync_config: ElectrumSyncConfig,
@@ -416,64 +453,65 @@ impl ElectrumChainSource {
 
 		let mut primary_update: Option<BdkUpdate> = None;
 		let mut primary_error: Option<Error> = None;
-		let mut additional_results = Vec::new();
 		let mut task_error = None;
 
-		// The additional wallets sync one after another on their connection. electrum-client can
-		// lose the wakeup of a call that overlaps another on the same connection, leaving it to
-		// wait until a later call reads its response, and nothing else uses this connection. The
-		// server answers a connection's requests in order anyway, so each wallet keeps its own
-		// deadline.
-		let mut additional_sync_requests = additional_sync_requests.into_iter();
-		while let Some((wallet_account, sync_req)) = additional_sync_requests.next() {
-			let timeout = additional_wallet_sync_timeout(
-				wallet_account,
-				&sync_req,
-				additional_full_scan_settings,
-			);
-			let incremental_batch_size = additional_wallet_incremental_batch_size(
-				wallet_account.account_index,
-				additional_full_scan_settings,
-			);
-			let client_used = Arc::clone(&connection.read().unwrap());
-			let result: Result<BdkUpdate, Error> = match sync_req {
-				super::WalletSyncRequest::Incremental(req) => electrum_client
-					.get_incremental_sync_wallet_update(
-						&connection,
-						Arc::clone(&client_used),
-						req,
-						cached_txs.iter().cloned(),
-						incremental_batch_size,
-						timeout,
-					)
-					.await
-					.map(|u| u.into()),
-				super::WalletSyncRequest::FullScan(req) => electrum_client
-					.get_full_scan_wallet_update(
-						&connection,
-						Arc::clone(&client_used),
-						req,
-						cached_txs.iter().cloned(),
-						additional_full_scan_settings,
-						timeout,
-					)
-					.await
-					.map(|u| u.into()),
-			};
-			if let Err(e) = &result {
-				log_warn!(self.logger, "Failed to sync wallet {:?}: {}", wallet_account, e);
-			}
-			let timed_out = matches!(result, Err(Error::WalletOperationTimeout));
-			additional_results.push((wallet_account, result));
-			// The abandoned call still runs on this connection, so the next wallet, or the next
-			// pass, gets a new one rather than overlapping it. If none can be had, the remaining
-			// wallets fail.
-			if timed_out && !electrum_client.replace_connection(&connection, &client_used).await {
-				for (wallet_account, _) in additional_sync_requests.by_ref() {
-					additional_results.push((wallet_account, Err(Error::ConnectionFailed)));
+		let additional_results = sync_additional_wallets_in_turn(
+			additional_sync_requests,
+			|| Arc::clone(&connection.read().unwrap()),
+			|wallet_account, sync_req, client_used| {
+				let timeout = additional_wallet_sync_timeout(
+					wallet_account,
+					&sync_req,
+					additional_full_scan_settings,
+				);
+				let incremental_batch_size = additional_wallet_incremental_batch_size(
+					wallet_account.account_index,
+					additional_full_scan_settings,
+				);
+				let (electrum_client, connection, cached_txs) = (
+					Arc::clone(&electrum_client),
+					Arc::clone(&connection),
+					Arc::clone(&cached_txs),
+				);
+				let logger = Arc::clone(&self.logger);
+				async move {
+					let result: Result<BdkUpdate, Error> = match sync_req {
+						super::WalletSyncRequest::Incremental(req) => electrum_client
+							.get_incremental_sync_wallet_update(
+								&connection,
+								client_used,
+								req,
+								cached_txs.iter().cloned(),
+								incremental_batch_size,
+								timeout,
+							)
+							.await
+							.map(|u| u.into()),
+						super::WalletSyncRequest::FullScan(req) => electrum_client
+							.get_full_scan_wallet_update(
+								&connection,
+								client_used,
+								req,
+								cached_txs.iter().cloned(),
+								additional_full_scan_settings,
+								timeout,
+							)
+							.await
+							.map(|u| u.into()),
+					};
+					if let Err(e) = &result {
+						log_warn!(logger, "Failed to sync wallet {:?}: {}", wallet_account, e);
+					}
+					result
 				}
-			}
-		}
+			},
+			|client_used| {
+				let (electrum_client, connection) =
+					(Arc::clone(&electrum_client), Arc::clone(&connection));
+				async move { electrum_client.replace_connection(&connection, &client_used).await }
+			},
+		)
+		.await;
 
 		while let Some(join_result) = join_set.join_next().await {
 			match join_result {
@@ -1889,6 +1927,81 @@ mod tests {
 		client.connect_main =
 			Arc::new(|| Err(ElectrumError::IOError(std::io::ErrorKind::ConnectionRefused.into())));
 		assert!(!runtime.block_on(client.replace_connection(&connection, &replaced)));
+	}
+
+	// Drives the additional wallets' loop with fake syncs: `outcomes` gives each wallet's result,
+	// `replaced` what replacing the connection returns. A timed-out sync also moves the connection
+	// to another client, as a background reconnect would. Returns the results and the calls in
+	// order.
+	fn run_additional_wallets(
+		outcomes: Vec<(u32, Result<(), Error>)>, replaced: bool,
+	) -> (Vec<(u32, Result<(), Error>)>, Vec<String>) {
+		let calls = Arc::new(Mutex::new(Vec::new()));
+		let client = Arc::new(Mutex::new(1u32));
+		let (sync_calls, replace_calls, current, swapped) =
+			(Arc::clone(&calls), Arc::clone(&calls), Arc::clone(&client), Arc::clone(&client));
+		let outcomes: HashMap<u32, Result<(), Error>> = outcomes.into_iter().collect();
+		let mut wallets: Vec<u32> = outcomes.keys().copied().collect();
+		wallets.sort();
+		let results = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+			sync_additional_wallets_in_turn(
+				wallets.into_iter().map(|w| (w, ())),
+				move || Arc::new(*current.lock().unwrap()),
+				move |wallet, (), client_used: Arc<u32>| {
+					sync_calls.lock().unwrap().push(format!("sync {} on {}", wallet, client_used));
+					let result = outcomes[&wallet];
+					if result == Err(Error::WalletOperationTimeout) {
+						*swapped.lock().unwrap() += 1;
+					}
+					async move { result }
+				},
+				move |client_used: Arc<u32>| {
+					replace_calls.lock().unwrap().push(format!("replace {}", client_used));
+					if replaced {
+						*client.lock().unwrap() += 1;
+					}
+					async move { replaced }
+				},
+			),
+		);
+		let calls = calls.lock().unwrap().clone();
+		(results, calls)
+	}
+
+	#[test]
+	fn timed_out_wallet_gets_its_connection_replaced_before_the_next_wallet() {
+		let (results, calls) = run_additional_wallets(
+			vec![(1, Err(Error::WalletOperationTimeout)), (2, Ok(()))],
+			true,
+		);
+		// The client the timed-out call used is replaced, not the one the connection moved to.
+		assert_eq!(calls, ["sync 1 on 1", "replace 1", "sync 2 on 3"]);
+		assert_eq!(results, [(1, Err(Error::WalletOperationTimeout)), (2, Ok(()))]);
+	}
+
+	#[test]
+	fn remaining_wallets_fail_unsynced_when_the_connection_cannot_be_replaced() {
+		let (results, calls) = run_additional_wallets(
+			vec![(1, Err(Error::WalletOperationTimeout)), (2, Ok(())), (3, Ok(()))],
+			false,
+		);
+		assert_eq!(calls, ["sync 1 on 1", "replace 1"]);
+		assert_eq!(
+			results,
+			[
+				(1, Err(Error::WalletOperationTimeout)),
+				(2, Err(Error::ConnectionFailed)),
+				(3, Err(Error::ConnectionFailed)),
+			]
+		);
+	}
+
+	#[test]
+	fn only_a_timeout_replaces_the_additional_connection() {
+		let (results, calls) =
+			run_additional_wallets(vec![(1, Err(Error::WalletOperationFailed)), (2, Ok(()))], true);
+		assert_eq!(calls, ["sync 1 on 1", "sync 2 on 1"]);
+		assert_eq!(results, [(1, Err(Error::WalletOperationFailed)), (2, Ok(()))]);
 	}
 
 	#[test]
