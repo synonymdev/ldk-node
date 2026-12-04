@@ -9966,19 +9966,22 @@ object FfiConverterTypeBackgroundSyncConfig: FfiConverterRustBuffer<BackgroundSy
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
     override fun allocationSize(value: BackgroundSyncConfig) = (
             FfiConverterULong.allocationSize(value.`onchainWalletSyncIntervalSecs`) +
             FfiConverterULong.allocationSize(value.`lightningWalletSyncIntervalSecs`) +
-            FfiConverterULong.allocationSize(value.`feeRateCacheUpdateIntervalSecs`)
+            FfiConverterULong.allocationSize(value.`feeRateCacheUpdateIntervalSecs`) +
+            FfiConverterULong.allocationSize(value.`additionalWalletSyncIntervalSecs`)
     )
 
     override fun write(value: BackgroundSyncConfig, buf: ByteBuffer) {
         FfiConverterULong.write(value.`onchainWalletSyncIntervalSecs`, buf)
         FfiConverterULong.write(value.`lightningWalletSyncIntervalSecs`, buf)
         FfiConverterULong.write(value.`feeRateCacheUpdateIntervalSecs`, buf)
+        FfiConverterULong.write(value.`additionalWalletSyncIntervalSecs`, buf)
     }
 }
 
@@ -11019,19 +11022,22 @@ object FfiConverterTypeRuntimeSyncIntervals: FfiConverterRustBuffer<RuntimeSyncI
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
     override fun allocationSize(value: RuntimeSyncIntervals) = (
             FfiConverterULong.allocationSize(value.`onchainWalletSyncIntervalSecs`) +
             FfiConverterULong.allocationSize(value.`lightningWalletSyncIntervalSecs`) +
-            FfiConverterULong.allocationSize(value.`feeRateCacheUpdateIntervalSecs`)
+            FfiConverterULong.allocationSize(value.`feeRateCacheUpdateIntervalSecs`) +
+            FfiConverterULong.allocationSize(value.`additionalWalletSyncIntervalSecs`)
     )
 
     override fun write(value: RuntimeSyncIntervals, buf: ByteBuffer) {
         FfiConverterULong.write(value.`onchainWalletSyncIntervalSecs`, buf)
         FfiConverterULong.write(value.`lightningWalletSyncIntervalSecs`, buf)
         FfiConverterULong.write(value.`feeRateCacheUpdateIntervalSecs`, buf)
+        FfiConverterULong.write(value.`additionalWalletSyncIntervalSecs`, buf)
     }
 }
 

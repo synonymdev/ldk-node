@@ -807,7 +807,8 @@ data class AnchorChannelsConfig (
 data class BackgroundSyncConfig (
     val `onchainWalletSyncIntervalSecs`: kotlin.ULong,
     val `lightningWalletSyncIntervalSecs`: kotlin.ULong,
-    val `feeRateCacheUpdateIntervalSecs`: kotlin.ULong
+    val `feeRateCacheUpdateIntervalSecs`: kotlin.ULong,
+    val `additionalWalletSyncIntervalSecs`: kotlin.ULong = 80uL
 ) {
     companion object
 }
@@ -1281,7 +1282,8 @@ data class RoutingFees (
 data class RuntimeSyncIntervals (
     val `onchainWalletSyncIntervalSecs`: kotlin.ULong,
     val `lightningWalletSyncIntervalSecs`: kotlin.ULong,
-    val `feeRateCacheUpdateIntervalSecs`: kotlin.ULong
+    val `feeRateCacheUpdateIntervalSecs`: kotlin.ULong,
+    val `additionalWalletSyncIntervalSecs`: kotlin.ULong = 80uL
 ) {
     companion object
 }
@@ -2289,7 +2291,8 @@ enum class SyncType {
 
     ONCHAIN_WALLET,
     LIGHTNING_WALLET,
-    FEE_RATE_CACHE;
+    FEE_RATE_CACHE,
+    ADDITIONAL_ONCHAIN_WALLETS;
     companion object
 }
 

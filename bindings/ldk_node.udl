@@ -51,12 +51,14 @@ dictionary BackgroundSyncConfig {
 	u64 onchain_wallet_sync_interval_secs;
 	u64 lightning_wallet_sync_interval_secs;
 	u64 fee_rate_cache_update_interval_secs;
+	u64 additional_wallet_sync_interval_secs = 80;
 };
 
 dictionary RuntimeSyncIntervals {
 	u64 onchain_wallet_sync_interval_secs;
 	u64 lightning_wallet_sync_interval_secs;
 	u64 fee_rate_cache_update_interval_secs;
+	u64 additional_wallet_sync_interval_secs = 80;
 };
 
 dictionary EsploraSyncConfig {
@@ -602,6 +604,7 @@ enum SyncType {
 	"OnchainWallet",
 	"LightningWallet",
 	"FeeRateCache",
+	"AdditionalOnchainWallets",
 };
 
 [Enum]

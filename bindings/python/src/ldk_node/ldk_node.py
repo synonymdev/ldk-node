@@ -8356,13 +8356,18 @@ class BackgroundSyncConfig:
     onchain_wallet_sync_interval_secs: "int"
     lightning_wallet_sync_interval_secs: "int"
     fee_rate_cache_update_interval_secs: "int"
-    def __init__(self, *, onchain_wallet_sync_interval_secs: "int", lightning_wallet_sync_interval_secs: "int", fee_rate_cache_update_interval_secs: "int"):
+    additional_wallet_sync_interval_secs: "int"
+    def __init__(self, *, onchain_wallet_sync_interval_secs: "int", lightning_wallet_sync_interval_secs: "int", fee_rate_cache_update_interval_secs: "int", additional_wallet_sync_interval_secs: "int" = _DEFAULT):
         self.onchain_wallet_sync_interval_secs = onchain_wallet_sync_interval_secs
         self.lightning_wallet_sync_interval_secs = lightning_wallet_sync_interval_secs
         self.fee_rate_cache_update_interval_secs = fee_rate_cache_update_interval_secs
+        if additional_wallet_sync_interval_secs is _DEFAULT:
+            self.additional_wallet_sync_interval_secs = 80
+        else:
+            self.additional_wallet_sync_interval_secs = additional_wallet_sync_interval_secs
 
     def __str__(self):
-        return "BackgroundSyncConfig(onchain_wallet_sync_interval_secs={}, lightning_wallet_sync_interval_secs={}, fee_rate_cache_update_interval_secs={})".format(self.onchain_wallet_sync_interval_secs, self.lightning_wallet_sync_interval_secs, self.fee_rate_cache_update_interval_secs)
+        return "BackgroundSyncConfig(onchain_wallet_sync_interval_secs={}, lightning_wallet_sync_interval_secs={}, fee_rate_cache_update_interval_secs={}, additional_wallet_sync_interval_secs={})".format(self.onchain_wallet_sync_interval_secs, self.lightning_wallet_sync_interval_secs, self.fee_rate_cache_update_interval_secs, self.additional_wallet_sync_interval_secs)
 
     def __eq__(self, other):
         if self.onchain_wallet_sync_interval_secs != other.onchain_wallet_sync_interval_secs:
@@ -8370,6 +8375,8 @@ class BackgroundSyncConfig:
         if self.lightning_wallet_sync_interval_secs != other.lightning_wallet_sync_interval_secs:
             return False
         if self.fee_rate_cache_update_interval_secs != other.fee_rate_cache_update_interval_secs:
+            return False
+        if self.additional_wallet_sync_interval_secs != other.additional_wallet_sync_interval_secs:
             return False
         return True
 
@@ -8380,6 +8387,7 @@ class _UniffiConverterTypeBackgroundSyncConfig(_UniffiConverterRustBuffer):
             onchain_wallet_sync_interval_secs=_UniffiConverterUInt64.read(buf),
             lightning_wallet_sync_interval_secs=_UniffiConverterUInt64.read(buf),
             fee_rate_cache_update_interval_secs=_UniffiConverterUInt64.read(buf),
+            additional_wallet_sync_interval_secs=_UniffiConverterUInt64.read(buf),
         )
 
     @staticmethod
@@ -8387,12 +8395,14 @@ class _UniffiConverterTypeBackgroundSyncConfig(_UniffiConverterRustBuffer):
         _UniffiConverterUInt64.check_lower(value.onchain_wallet_sync_interval_secs)
         _UniffiConverterUInt64.check_lower(value.lightning_wallet_sync_interval_secs)
         _UniffiConverterUInt64.check_lower(value.fee_rate_cache_update_interval_secs)
+        _UniffiConverterUInt64.check_lower(value.additional_wallet_sync_interval_secs)
 
     @staticmethod
     def write(value, buf):
         _UniffiConverterUInt64.write(value.onchain_wallet_sync_interval_secs, buf)
         _UniffiConverterUInt64.write(value.lightning_wallet_sync_interval_secs, buf)
         _UniffiConverterUInt64.write(value.fee_rate_cache_update_interval_secs, buf)
+        _UniffiConverterUInt64.write(value.additional_wallet_sync_interval_secs, buf)
 
 
 class BalanceDetails:
@@ -10307,13 +10317,18 @@ class RuntimeSyncIntervals:
     onchain_wallet_sync_interval_secs: "int"
     lightning_wallet_sync_interval_secs: "int"
     fee_rate_cache_update_interval_secs: "int"
-    def __init__(self, *, onchain_wallet_sync_interval_secs: "int", lightning_wallet_sync_interval_secs: "int", fee_rate_cache_update_interval_secs: "int"):
+    additional_wallet_sync_interval_secs: "int"
+    def __init__(self, *, onchain_wallet_sync_interval_secs: "int", lightning_wallet_sync_interval_secs: "int", fee_rate_cache_update_interval_secs: "int", additional_wallet_sync_interval_secs: "int" = _DEFAULT):
         self.onchain_wallet_sync_interval_secs = onchain_wallet_sync_interval_secs
         self.lightning_wallet_sync_interval_secs = lightning_wallet_sync_interval_secs
         self.fee_rate_cache_update_interval_secs = fee_rate_cache_update_interval_secs
+        if additional_wallet_sync_interval_secs is _DEFAULT:
+            self.additional_wallet_sync_interval_secs = 80
+        else:
+            self.additional_wallet_sync_interval_secs = additional_wallet_sync_interval_secs
 
     def __str__(self):
-        return "RuntimeSyncIntervals(onchain_wallet_sync_interval_secs={}, lightning_wallet_sync_interval_secs={}, fee_rate_cache_update_interval_secs={})".format(self.onchain_wallet_sync_interval_secs, self.lightning_wallet_sync_interval_secs, self.fee_rate_cache_update_interval_secs)
+        return "RuntimeSyncIntervals(onchain_wallet_sync_interval_secs={}, lightning_wallet_sync_interval_secs={}, fee_rate_cache_update_interval_secs={}, additional_wallet_sync_interval_secs={})".format(self.onchain_wallet_sync_interval_secs, self.lightning_wallet_sync_interval_secs, self.fee_rate_cache_update_interval_secs, self.additional_wallet_sync_interval_secs)
 
     def __eq__(self, other):
         if self.onchain_wallet_sync_interval_secs != other.onchain_wallet_sync_interval_secs:
@@ -10321,6 +10336,8 @@ class RuntimeSyncIntervals:
         if self.lightning_wallet_sync_interval_secs != other.lightning_wallet_sync_interval_secs:
             return False
         if self.fee_rate_cache_update_interval_secs != other.fee_rate_cache_update_interval_secs:
+            return False
+        if self.additional_wallet_sync_interval_secs != other.additional_wallet_sync_interval_secs:
             return False
         return True
 
@@ -10331,6 +10348,7 @@ class _UniffiConverterTypeRuntimeSyncIntervals(_UniffiConverterRustBuffer):
             onchain_wallet_sync_interval_secs=_UniffiConverterUInt64.read(buf),
             lightning_wallet_sync_interval_secs=_UniffiConverterUInt64.read(buf),
             fee_rate_cache_update_interval_secs=_UniffiConverterUInt64.read(buf),
+            additional_wallet_sync_interval_secs=_UniffiConverterUInt64.read(buf),
         )
 
     @staticmethod
@@ -10338,12 +10356,14 @@ class _UniffiConverterTypeRuntimeSyncIntervals(_UniffiConverterRustBuffer):
         _UniffiConverterUInt64.check_lower(value.onchain_wallet_sync_interval_secs)
         _UniffiConverterUInt64.check_lower(value.lightning_wallet_sync_interval_secs)
         _UniffiConverterUInt64.check_lower(value.fee_rate_cache_update_interval_secs)
+        _UniffiConverterUInt64.check_lower(value.additional_wallet_sync_interval_secs)
 
     @staticmethod
     def write(value, buf):
         _UniffiConverterUInt64.write(value.onchain_wallet_sync_interval_secs, buf)
         _UniffiConverterUInt64.write(value.lightning_wallet_sync_interval_secs, buf)
         _UniffiConverterUInt64.write(value.fee_rate_cache_update_interval_secs, buf)
+        _UniffiConverterUInt64.write(value.additional_wallet_sync_interval_secs, buf)
 
 
 class ScoringDecayParameters:
@@ -15541,6 +15561,8 @@ class SyncType(enum.Enum):
 
     FEE_RATE_CACHE = 2
 
+    ADDITIONAL_ONCHAIN_WALLETS = 3
+
 
 
 class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
@@ -15553,6 +15575,8 @@ class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
             return SyncType.LIGHTNING_WALLET
         if variant == 3:
             return SyncType.FEE_RATE_CACHE
+        if variant == 4:
+            return SyncType.ADDITIONAL_ONCHAIN_WALLETS
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -15562,6 +15586,8 @@ class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
         if value == SyncType.LIGHTNING_WALLET:
             return
         if value == SyncType.FEE_RATE_CACHE:
+            return
+        if value == SyncType.ADDITIONAL_ONCHAIN_WALLETS:
             return
         raise ValueError(value)
 
@@ -15573,6 +15599,8 @@ class _UniffiConverterTypeSyncType(_UniffiConverterRustBuffer):
             buf.write_i32(2)
         if value == SyncType.FEE_RATE_CACHE:
             buf.write_i32(3)
+        if value == SyncType.ADDITIONAL_ONCHAIN_WALLETS:
+            buf.write_i32(4)
 
 
 

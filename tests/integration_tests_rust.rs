@@ -33,8 +33,7 @@ use ldk_node::payment::{
 	ConfirmationStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
 	QrPaymentResult,
 };
-use ldk_node::{Builder, DynStore, Event, NodeError, OnchainSendResult};
-
+use ldk_node::{Builder, DynStore, Event, NodeError, OnchainSendResult, SyncType};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
@@ -2998,35 +2997,34 @@ fn sync_completed_event() {
 	let config = random_config(false);
 	let node = setup_node(&chain_source, config, None);
 
-	while node.next_event().is_some() {
-		node.event_handled().unwrap();
-	}
-
-	node.sync_wallets().unwrap();
-
-	let mut found_sync_completed = false;
-	for _ in 0..10 {
-		if let Some(event) = node.next_event() {
-			match event {
-				Event::SyncCompleted { sync_type, synced_block_height } => {
-					println!(
-						"Received SyncCompleted event: type={:?}, height={}",
-						sync_type, synced_block_height
-					);
-					found_sync_completed = true;
-					node.event_handled().unwrap();
-					break;
-				},
-				other_event => {
-					println!("Got other event: {:?}", other_event);
-					node.event_handled().unwrap();
-				},
+	let completed_sync_types = || {
+		let mut sync_types = Vec::new();
+		for _ in 0..10 {
+			while let Some(event) = node.next_event() {
+				if let Event::SyncCompleted { sync_type, .. } = event {
+					sync_types.push(sync_type);
+				}
+				node.event_handled().unwrap();
 			}
+			std::thread::sleep(Duration::from_millis(100));
 		}
-		std::thread::sleep(Duration::from_millis(100));
-	}
+		sync_types
+	};
+	completed_sync_types();
 
-	assert!(found_sync_completed, "Should have received SyncCompleted event");
+	// Without additional wallets only the primary reports.
+	node.sync_wallets().unwrap();
+	let sync_types = completed_sync_types();
+	assert!(sync_types.contains(&SyncType::OnchainWallet), "{:?}", sync_types);
+	assert!(!sync_types.contains(&SyncType::AdditionalOnchainWallets), "{:?}", sync_types);
+
+	// With one, its pass reports too.
+	let xpub = node.export_onchain_wallet_account_xpub(AddressType::NativeSegwit, 1).unwrap();
+	node.add_onchain_wallet_account(AddressType::NativeSegwit, 1, xpub).unwrap();
+	node.sync_wallets().unwrap();
+	let sync_types = completed_sync_types();
+	assert!(sync_types.contains(&SyncType::OnchainWallet), "{:?}", sync_types);
+	assert!(sync_types.contains(&SyncType::AdditionalOnchainWallets), "{:?}", sync_types);
 
 	node.stop().unwrap();
 }

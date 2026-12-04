@@ -1,7 +1,11 @@
-# 0.7.0-rc.85 (Synonym Fork)
+# 0.7.0-rc.91 (Synonym Fork)
 
 ## Bug Fixes
 
+- An on-chain send from a monitored address type whose change went to the primary is now reported as a send, not as receiving its change, when the primary syncs first, such as after a restore.
+- An on-chain send that a sync reads as its own change, because the wallet it spent from is not loaded, now keeps its amount and fee instead of showing the change amount with no fee.
+- Fixed an additional wallets' sync pass hanging for up to its full deadline, and `sync_wallets` waiting with it, after a primary address type change: additional wallets now sync one after another on their Electrum connection, each within its own deadline.
+- Fixed `sync_wallets` never returning, and background wallet, Lightning and fee syncs stopping with it, on VSS-backed nodes: a sync VSS call made beside another pending sync step no longer takes that step's wakeup.
 - Fixed slow node starts on mobile networks since 0.7.0-rc.82: VSS writes reuse the connection the store's reads opened instead of opening a new one.
 - A panic in the mobile bindings no longer aborts the app: exports return an error, every running node stops processing and persisting, and a node built before the panic fails to start with `PersistenceFailed`, so build a new one.
 - Prevent writes of a stopped node, still retrying against VSS or started by its detached work, from overwriting the state of a node rebuilt on the same store: building a VSS store now waits for a node still running on the same store and wallet to stop and for its writes, retries included, to return, fails with `KVStoreSetupFailed` without replacing anything if they have not after 60 s, and otherwise drops the earlier store's writes from then on, failing all but channel monitor writes; a node whose store has been replaced fails to start with `PersistenceFailed`.
@@ -87,6 +91,7 @@
 
 ## Synonym Fork Additions
 
+- Additional on-chain wallets (monitored address types and derived accounts) sync in the background on their own `additional_wallet_sync_interval_secs` interval, apart from the primary wallet, and over their own Electrum connection, so their sync no longer delays or times out the primary wallet's. Their pass reports `SyncCompleted` with the new `SyncType::AdditionalOnchainWallets`, while `SyncType::OnchainWallet` now covers the primary wallet only.
 - Added `build_with_vss_store_and_lnurl_auth_key_domain`, which signs VSS LNURL-auth for a fixed key domain while calling the auth server on a subdomain of it, so wallets keep their VSS identity when the auth server moves to that subdomain.
 - Accept incoming payments up to the full channel value, instead of 10% of it, on nodes that cannot announce channels (no node alias or listening addresses), for channels opened after the update.
 - Expose the exact prepared transaction fee so applications can validate the approved total before broadcast.

@@ -19,7 +19,7 @@ use lightning_transaction_sync::EsploraSyncClient;
 
 use super::{
 	non_final_rejection, periodically_archive_fully_resolved_monitors, BroadcastResponse,
-	WalletSyncStatus,
+	OnchainSyncScope, WalletSyncStatus,
 };
 use crate::config::{
 	AddressTypeRuntimeConfig, Config, EsploraSyncConfig, BDK_CLIENT_CONCURRENCY,
@@ -39,12 +39,14 @@ pub(super) struct EsploraChainSource {
 	pub(super) sync_config: EsploraSyncConfig,
 	esplora_client: EsploraAsyncClient,
 	onchain_wallet_sync_status: Mutex<WalletSyncStatus>,
+	additional_wallet_sync_status: Mutex<WalletSyncStatus>,
+	sync_apply_lock: Mutex<()>,
 	tx_sync: Arc<EsploraSyncClient<Arc<Logger>>>,
 	lightning_wallet_sync_status: Mutex<WalletSyncStatus>,
 	fee_estimator: Arc<OnchainFeeEstimator>,
 	pub(super) kv_store: Arc<DynStore>,
 	pub(super) config: Arc<Config>,
-	address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
+	pub(super) address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
 	logger: Arc<Logger>,
 	pub(super) node_metrics: Arc<RwLock<NodeMetrics>>,
 }
@@ -98,6 +100,8 @@ impl EsploraChainSource {
 			sync_config,
 			esplora_client,
 			onchain_wallet_sync_status,
+			additional_wallet_sync_status: Mutex::new(WalletSyncStatus::Completed),
+			sync_apply_lock: Mutex::new(()),
 			tx_sync,
 			lightning_wallet_sync_status,
 			fee_estimator,
@@ -109,47 +113,57 @@ impl EsploraChainSource {
 		}
 	}
 
+	fn wallet_sync_status(&self, scope: OnchainSyncScope) -> &Mutex<WalletSyncStatus> {
+		match scope {
+			OnchainSyncScope::Primary => &self.onchain_wallet_sync_status,
+			OnchainSyncScope::Additional => &self.additional_wallet_sync_status,
+		}
+	}
+
 	pub(super) async fn sync_onchain_wallet(
-		&self, onchain_wallet: Arc<Wallet>,
-	) -> super::WalletSyncOutcome {
+		&self, onchain_wallet: Arc<Wallet>, scope: OnchainSyncScope,
+	) -> (super::WalletSyncOutcome, Option<super::WalletSyncGuard<'_>>) {
 		let receiver_res = {
-			let mut status_lock = self.onchain_wallet_sync_status.lock().unwrap();
+			let mut status_lock = self.wallet_sync_status(scope).lock().unwrap();
 			status_lock.register_or_subscribe_pending_sync()
 		};
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				Ok(Ok(())) => return super::WalletSyncOutcome::new(Vec::new(), None),
-				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
+				Ok(Ok(())) => return (super::WalletSyncOutcome::waited(), None),
+				Ok(Err(e)) => return (super::WalletSyncOutcome::failed(e), None),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
 					log_error!(self.logger, "Failed to receive wallet sync result: {:?}", e);
-					return super::WalletSyncOutcome::failed(Error::WalletOperationFailed);
+					return (super::WalletSyncOutcome::failed(Error::WalletOperationFailed), None);
 				},
 			}
 		}
 
+		let sync_guard = super::WalletSyncGuard::new(self.wallet_sync_status(scope));
 		let outcome = self
-			.sync_onchain_wallet_inner(onchain_wallet)
+			.sync_onchain_wallet_inner(onchain_wallet, scope)
 			.await
 			.unwrap_or_else(super::WalletSyncOutcome::failed);
-
-		self.onchain_wallet_sync_status
-			.lock()
-			.unwrap()
-			.propagate_result_to_subscribers(outcome.result());
-
-		outcome
+		// The caller finishes the pass once it has reported the pass's events.
+		(outcome, Some(sync_guard))
 	}
 
 	async fn sync_onchain_wallet_inner(
-		&self, onchain_wallet: Arc<Wallet>,
+		&self, onchain_wallet: Arc<Wallet>, scope: OnchainSyncScope,
 	) -> Result<super::WalletSyncOutcome, Error> {
 		let primary_incremental =
 			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
 
-		let additional_accounts =
-			self.address_type_runtime_config.read().unwrap().additional_wallet_accounts();
+		let additional_accounts = match scope {
+			OnchainSyncScope::Primary => Vec::new(),
+			OnchainSyncScope::Additional => {
+				self.address_type_runtime_config.read().unwrap().additional_wallet_accounts()
+			},
+		};
+		if scope == OnchainSyncScope::Additional && additional_accounts.is_empty() {
+			return Ok(super::WalletSyncOutcome::skipped());
+		}
 		let additional_sync_requests = super::collect_additional_sync_requests(
 			&additional_accounts,
 			&onchain_wallet,
@@ -157,10 +171,16 @@ impl EsploraChainSource {
 			&self.logger,
 		)?;
 
-		let primary_request: super::WalletSyncRequest = if primary_incremental {
-			super::WalletSyncRequest::Incremental(onchain_wallet.get_incremental_sync_request())
-		} else {
-			super::WalletSyncRequest::FullScan(onchain_wallet.get_full_scan_request())
+		let primary_request = match scope {
+			OnchainSyncScope::Additional => None,
+			OnchainSyncScope::Primary if primary_incremental => {
+				Some(super::WalletSyncRequest::Incremental(
+					onchain_wallet.get_incremental_sync_request(),
+				))
+			},
+			OnchainSyncScope::Primary => {
+				Some(super::WalletSyncRequest::FullScan(onchain_wallet.get_full_scan_request()))
+			},
 		};
 
 		// Primary wallet is identified by address_type = None in the JoinSet results.
@@ -176,7 +196,8 @@ impl EsploraChainSource {
 
 		let client = self.esplora_client.clone();
 		match primary_request {
-			super::WalletSyncRequest::Incremental(req) => {
+			None => {},
+			Some(super::WalletSyncRequest::Incremental(req)) => {
 				join_set.spawn(async move {
 					let result = tokio::time::timeout(
 						Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
@@ -187,7 +208,7 @@ impl EsploraChainSource {
 					(None, result)
 				});
 			},
-			super::WalletSyncRequest::FullScan(req) => {
+			Some(super::WalletSyncRequest::FullScan(req)) => {
 				join_set.spawn(async move {
 					let result = tokio::time::timeout(
 						Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
@@ -304,7 +325,8 @@ impl EsploraChainSource {
 			};
 		}
 
-		if primary_update.is_none() && primary_error.is_none() {
+		if scope == OnchainSyncScope::Primary && primary_update.is_none() && primary_error.is_none()
+		{
 			log_error!(self.logger, "Primary wallet sync task failed unexpectedly");
 			primary_error = Some(Error::WalletOperationFailed);
 		}
@@ -316,12 +338,21 @@ impl EsploraChainSource {
 			&onchain_wallet,
 			&self.node_metrics,
 			&self.logger,
+			&self.sync_apply_lock,
 		);
 		if outcome.primary_applied {
 			log_info!(
 				self.logger,
 				"{} of primary on-chain wallet finished in {}ms.",
 				if primary_incremental { "Incremental sync" } else { "Full sync" },
+				now.elapsed().as_millis()
+			);
+		}
+		if scope == OnchainSyncScope::Additional {
+			log_info!(
+				self.logger,
+				"Sync of {} additional on-chain wallets finished in {}ms.",
+				additional_accounts.len(),
 				now.elapsed().as_millis()
 			);
 		}
@@ -342,7 +373,14 @@ impl EsploraChainSource {
 			}
 		}
 
-		Ok(super::WalletSyncOutcome::new(outcome.events, outcome.error))
+		Ok(super::WalletSyncOutcome {
+			events: outcome.events,
+			evicted_txids: outcome.evicted_txids,
+			error: outcome.error,
+			synced_accounts: outcome.synced_accounts,
+			skipped: false,
+			waited: false,
+		})
 	}
 
 	pub(super) async fn sync_lightning_wallet(
@@ -643,10 +681,9 @@ mod broadcast_tests {
 	use std::net::TcpListener;
 	use std::thread;
 
+	use super::*;
 	use crate::io::test_utils::InMemoryStore;
 	use crate::runtime::Runtime;
-
-	use super::*;
 
 	#[test]
 	fn esplora_broadcast_http_requires_matching_txid_acknowledgement() {

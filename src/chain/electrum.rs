@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use super::{
 	non_final_rejection, periodically_archive_fully_resolved_monitors, BroadcastResponse,
-	WalletSyncStatus,
+	OnchainSyncScope, WalletSyncStatus,
 };
 use crate::config::{
 	AddressTypeRuntimeConfig, Config, ElectrumSyncConfig, BDK_CLIENT_STOP_GAP,
@@ -189,16 +189,77 @@ fn derived_wallet_incremental_sync_timeout(
 	Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS.saturating_add(request_count))
 }
 
+/// The deadline one additional wallet's sync would get on its own.
+fn additional_wallet_sync_timeout(
+	wallet_account: crate::config::OnchainWalletAccount, request: &super::WalletSyncRequest,
+	full_scan_settings: FullScanSettings,
+) -> Duration {
+	match request {
+		super::WalletSyncRequest::Incremental(_) if wallet_account.account_index == 0 => {
+			Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS)
+		},
+		super::WalletSyncRequest::Incremental(req) => derived_wallet_incremental_sync_timeout(
+			req.progress(),
+			additional_wallet_incremental_batch_size(
+				wallet_account.account_index,
+				full_scan_settings,
+			),
+		),
+		super::WalletSyncRequest::FullScan(req) => {
+			additional_wallet_full_scan_timeout(full_scan_settings, req.keychains().len())
+		},
+	}
+}
+
+/// Syncs the additional wallets one after another on their connection. electrum-client can lose
+/// the wakeup of a call that overlaps another on the same connection, leaving it to wait until a
+/// later call reads its response, and nothing else uses this connection. The server answers a
+/// connection's requests in order anyway, so each wallet keeps its own deadline.
+///
+/// After a wallet times out, its abandoned call still runs on the client it used, so the
+/// connection is replaced before the next wallet, or the next pass, uses it. If it cannot be
+/// replaced, the remaining wallets fail with [`Error::ConnectionFailed`] without being synced.
+async fn sync_additional_wallets_in_turn<A, Q, U, C, S, SF, R, RF>(
+	requests: impl IntoIterator<Item = (A, Q)>, current_client: impl Fn() -> Arc<C>,
+	mut sync_one: S, mut replace: R,
+) -> Vec<(A, Result<U, Error>)>
+where
+	S: FnMut(A, Q, Arc<C>) -> SF,
+	SF: std::future::Future<Output = Result<U, Error>>,
+	R: FnMut(Arc<C>) -> RF,
+	RF: std::future::Future<Output = bool>,
+	A: Copy,
+{
+	let mut results = Vec::new();
+	let mut requests = requests.into_iter();
+	while let Some((wallet_account, sync_req)) = requests.next() {
+		// One snapshot per wallet: the client that runs the call is the one replaced on timeout.
+		let client_used = current_client();
+		let result = sync_one(wallet_account, sync_req, Arc::clone(&client_used)).await;
+		let timed_out = matches!(result, Err(Error::WalletOperationTimeout));
+		results.push((wallet_account, result));
+		if timed_out && !replace(client_used).await {
+			for (wallet_account, _) in requests.by_ref() {
+				results.push((wallet_account, Err(Error::ConnectionFailed)));
+			}
+			break;
+		}
+	}
+	results
+}
+
 pub(super) struct ElectrumChainSource {
 	server_url: String,
 	pub(super) sync_config: ElectrumSyncConfig,
 	electrum_runtime_status: RwLock<ElectrumRuntimeStatus>,
 	onchain_wallet_sync_status: Mutex<WalletSyncStatus>,
+	additional_wallet_sync_status: Mutex<WalletSyncStatus>,
+	sync_apply_lock: Mutex<()>,
 	lightning_wallet_sync_status: Mutex<WalletSyncStatus>,
 	fee_estimator: Arc<OnchainFeeEstimator>,
 	pub(super) kv_store: Arc<DynStore>,
 	pub(super) config: Arc<Config>,
-	address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
+	pub(super) address_type_runtime_config: Arc<RwLock<AddressTypeRuntimeConfig>>,
 	logger: Arc<Logger>,
 	pub(super) node_metrics: Arc<RwLock<NodeMetrics>>,
 }
@@ -218,6 +279,8 @@ impl ElectrumChainSource {
 			sync_config,
 			electrum_runtime_status,
 			onchain_wallet_sync_status,
+			additional_wallet_sync_status: Mutex::new(WalletSyncStatus::Completed),
+			sync_apply_lock: Mutex::new(()),
 			lightning_wallet_sync_status,
 			fee_estimator,
 			kv_store,
@@ -252,41 +315,44 @@ impl ElectrumChainSource {
 		}
 	}
 
+	fn wallet_sync_status(&self, scope: OnchainSyncScope) -> &Mutex<WalletSyncStatus> {
+		match scope {
+			OnchainSyncScope::Primary => &self.onchain_wallet_sync_status,
+			OnchainSyncScope::Additional => &self.additional_wallet_sync_status,
+		}
+	}
+
 	pub(crate) async fn sync_onchain_wallet(
-		&self, onchain_wallet: Arc<Wallet>,
-	) -> super::WalletSyncOutcome {
+		&self, onchain_wallet: Arc<Wallet>, scope: OnchainSyncScope,
+	) -> (super::WalletSyncOutcome, Option<super::WalletSyncGuard<'_>>) {
 		let receiver_res = {
-			let mut status_lock = self.onchain_wallet_sync_status.lock().unwrap();
+			let mut status_lock = self.wallet_sync_status(scope).lock().unwrap();
 			status_lock.register_or_subscribe_pending_sync()
 		};
 		if let Some(mut sync_receiver) = receiver_res {
 			log_info!(self.logger, "Sync in progress, skipping.");
 			match sync_receiver.recv().await {
-				Ok(Ok(())) => return super::WalletSyncOutcome::new(Vec::new(), None),
-				Ok(Err(e)) => return super::WalletSyncOutcome::failed(e),
+				Ok(Ok(())) => return (super::WalletSyncOutcome::waited(), None),
+				Ok(Err(e)) => return (super::WalletSyncOutcome::failed(e), None),
 				Err(e) => {
 					debug_assert!(false, "Failed to receive wallet sync result: {:?}", e);
 					log_error!(self.logger, "Failed to receive wallet sync result: {:?}", e);
-					return super::WalletSyncOutcome::failed(Error::WalletOperationFailed);
+					return (super::WalletSyncOutcome::failed(Error::WalletOperationFailed), None);
 				},
 			}
 		}
 
+		let sync_guard = super::WalletSyncGuard::new(self.wallet_sync_status(scope));
 		let outcome = self
-			.sync_onchain_wallet_inner(onchain_wallet)
+			.sync_onchain_wallet_inner(onchain_wallet, scope)
 			.await
 			.unwrap_or_else(super::WalletSyncOutcome::failed);
-
-		self.onchain_wallet_sync_status
-			.lock()
-			.unwrap()
-			.propagate_result_to_subscribers(outcome.result());
-
-		outcome
+		// The caller finishes the pass once it has reported the pass's events.
+		(outcome, Some(sync_guard))
 	}
 
 	async fn sync_onchain_wallet_inner(
-		&self, onchain_wallet: Arc<Wallet>,
+		&self, onchain_wallet: Arc<Wallet>, scope: OnchainSyncScope,
 	) -> Result<super::WalletSyncOutcome, Error> {
 		let electrum_client: Arc<ElectrumRuntimeClient> =
 			if let Some(client) = self.electrum_runtime_status.read().unwrap().client().as_ref() {
@@ -302,8 +368,21 @@ impl ElectrumChainSource {
 		let primary_incremental =
 			self.node_metrics.read().unwrap().latest_onchain_wallet_sync_timestamp.is_some();
 
-		let additional_accounts =
-			self.address_type_runtime_config.read().unwrap().additional_wallet_accounts();
+		let additional_accounts = match scope {
+			OnchainSyncScope::Primary => Vec::new(),
+			OnchainSyncScope::Additional => {
+				self.address_type_runtime_config.read().unwrap().additional_wallet_accounts()
+			},
+		};
+		if scope == OnchainSyncScope::Additional && additional_accounts.is_empty() {
+			return Ok(super::WalletSyncOutcome::skipped());
+		}
+		// Additional wallets use their own connection: an Electrum server answers a connection's
+		// requests in order, so on a shared one the primary's would wait behind theirs.
+		let connection = match scope {
+			OnchainSyncScope::Primary => electrum_client.main_connection(),
+			OnchainSyncScope::Additional => electrum_client.additional_connection().await?,
+		};
 		let additional_sync_requests = super::collect_additional_sync_requests(
 			&additional_accounts,
 			&onchain_wallet,
@@ -312,104 +391,61 @@ impl ElectrumChainSource {
 		)?;
 		let additional_full_scan_settings = additional_wallet_full_scan_settings(&self.sync_config);
 
-		let primary_request: super::WalletSyncRequest = if primary_incremental {
-			super::WalletSyncRequest::Incremental(onchain_wallet.get_incremental_sync_request())
-		} else {
-			super::WalletSyncRequest::FullScan(onchain_wallet.get_full_scan_request())
+		let primary_request = match scope {
+			OnchainSyncScope::Additional => None,
+			OnchainSyncScope::Primary if primary_incremental => {
+				Some(super::WalletSyncRequest::Incremental(
+					onchain_wallet.get_incremental_sync_request(),
+				))
+			},
+			OnchainSyncScope::Primary => {
+				Some(super::WalletSyncRequest::FullScan(onchain_wallet.get_full_scan_request()))
+			},
 		};
 
 		// Collect cached transactions once and share via Arc to avoid cloning
 		// the entire Vec for each spawned task.
 		let cached_txs = Arc::new(onchain_wallet.get_cached_txs());
 
-		// Primary wallet is identified by address_type = None in the JoinSet results.
 		let now = Instant::now();
-		let mut join_set: tokio::task::JoinSet<(
-			Option<crate::config::OnchainWalletAccount>,
-			Result<BdkUpdate, Error>,
-		)> = tokio::task::JoinSet::new();
+		let mut join_set: tokio::task::JoinSet<Result<BdkUpdate, Error>> =
+			tokio::task::JoinSet::new();
 
 		{
 			let client = Arc::clone(&electrum_client);
+			let connection = Arc::clone(&connection);
+			let main_client = Arc::clone(&connection.read().unwrap());
 			let txs = Arc::clone(&cached_txs);
 			match primary_request {
-				super::WalletSyncRequest::Incremental(req) => {
+				None => {},
+				Some(super::WalletSyncRequest::Incremental(req)) => {
 					join_set.spawn(async move {
-						let result: Result<BdkUpdate, Error> = client
+						client
 							.get_incremental_sync_wallet_update(
+								&connection,
+								main_client,
 								req,
 								txs.iter().cloned(),
 								BDK_ELECTRUM_CLIENT_BATCH_SIZE,
 								Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
 							)
 							.await
-							.map(|u| u.into());
-						(None, result)
+							.map(|u| u.into())
 					});
 				},
-				super::WalletSyncRequest::FullScan(req) => {
+				Some(super::WalletSyncRequest::FullScan(req)) => {
 					join_set.spawn(async move {
-						let result: Result<BdkUpdate, Error> = client
+						client
 							.get_full_scan_wallet_update(
+								&connection,
+								main_client,
 								req,
 								txs.iter().cloned(),
 								PRIMARY_WALLET_FULL_SCAN_SETTINGS,
 								Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS),
 							)
 							.await
-							.map(|u| u.into());
-						(None, result)
-					});
-				},
-			}
-		}
-
-		for (wallet_account, sync_req) in additional_sync_requests {
-			let client = Arc::clone(&electrum_client);
-			let txs = Arc::clone(&cached_txs);
-			let incremental_batch_size = additional_wallet_incremental_batch_size(
-				wallet_account.account_index,
-				additional_full_scan_settings,
-			);
-			match sync_req {
-				super::WalletSyncRequest::Incremental(req) => {
-					let timeout = if wallet_account.account_index == 0 {
-						Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS)
-					} else {
-						derived_wallet_incremental_sync_timeout(
-							req.progress(),
-							incremental_batch_size,
-						)
-					};
-					join_set.spawn(async move {
-						let result: Result<BdkUpdate, Error> = client
-							.get_incremental_sync_wallet_update(
-								req,
-								txs.iter().cloned(),
-								incremental_batch_size,
-								timeout,
-							)
-							.await
-							.map(|u| u.into());
-						(Some(wallet_account), result)
-					});
-				},
-				super::WalletSyncRequest::FullScan(req) => {
-					let timeout = additional_wallet_full_scan_timeout(
-						additional_full_scan_settings,
-						req.keychains().len(),
-					);
-					join_set.spawn(async move {
-						let result: Result<BdkUpdate, Error> = client
-							.get_full_scan_wallet_update(
-								req,
-								txs.iter().cloned(),
-								additional_full_scan_settings,
-								timeout,
-							)
-							.await
-							.map(|u| u.into());
-						(Some(wallet_account), result)
+							.map(|u| u.into())
 					});
 				},
 			}
@@ -417,24 +453,70 @@ impl ElectrumChainSource {
 
 		let mut primary_update: Option<BdkUpdate> = None;
 		let mut primary_error: Option<Error> = None;
-		let mut additional_results = Vec::new();
 		let mut task_error = None;
+
+		let additional_results = sync_additional_wallets_in_turn(
+			additional_sync_requests,
+			|| Arc::clone(&connection.read().unwrap()),
+			|wallet_account, sync_req, client_used| {
+				let timeout = additional_wallet_sync_timeout(
+					wallet_account,
+					&sync_req,
+					additional_full_scan_settings,
+				);
+				let incremental_batch_size = additional_wallet_incremental_batch_size(
+					wallet_account.account_index,
+					additional_full_scan_settings,
+				);
+				let (electrum_client, connection, cached_txs) = (
+					Arc::clone(&electrum_client),
+					Arc::clone(&connection),
+					Arc::clone(&cached_txs),
+				);
+				let logger = Arc::clone(&self.logger);
+				async move {
+					let result: Result<BdkUpdate, Error> = match sync_req {
+						super::WalletSyncRequest::Incremental(req) => electrum_client
+							.get_incremental_sync_wallet_update(
+								&connection,
+								client_used,
+								req,
+								cached_txs.iter().cloned(),
+								incremental_batch_size,
+								timeout,
+							)
+							.await
+							.map(|u| u.into()),
+						super::WalletSyncRequest::FullScan(req) => electrum_client
+							.get_full_scan_wallet_update(
+								&connection,
+								client_used,
+								req,
+								cached_txs.iter().cloned(),
+								additional_full_scan_settings,
+								timeout,
+							)
+							.await
+							.map(|u| u.into()),
+					};
+					if let Err(e) = &result {
+						log_warn!(logger, "Failed to sync wallet {:?}: {}", wallet_account, e);
+					}
+					result
+				}
+			},
+			|client_used| {
+				let (electrum_client, connection) =
+					(Arc::clone(&electrum_client), Arc::clone(&connection));
+				async move { electrum_client.replace_connection(&connection, &client_used).await }
+			},
+		)
+		.await;
 
 		while let Some(join_result) = join_set.join_next().await {
 			match join_result {
-				Ok((None, Ok(update))) => {
-					primary_update = Some(update);
-				},
-				Ok((None, Err(e))) => {
-					primary_error = Some(e);
-				},
-				Ok((Some(wallet_account), Ok(update))) => {
-					additional_results.push((wallet_account, Ok(update)));
-				},
-				Ok((Some(wallet_account), Err(e))) => {
-					log_warn!(self.logger, "Failed to sync wallet {:?}: {}", wallet_account, e);
-					additional_results.push((wallet_account, Err(e)));
-				},
+				Ok(Ok(update)) => primary_update = Some(update),
+				Ok(Err(e)) => primary_error = Some(e),
 				Err(e) => {
 					log_warn!(self.logger, "Wallet sync task panicked: {}", e);
 					task_error = Some(Error::WalletOperationFailed);
@@ -442,7 +524,8 @@ impl ElectrumChainSource {
 			};
 		}
 
-		if primary_update.is_none() && primary_error.is_none() {
+		if scope == OnchainSyncScope::Primary && primary_update.is_none() && primary_error.is_none()
+		{
 			log_error!(self.logger, "Primary wallet sync task failed unexpectedly");
 			primary_error = Some(Error::WalletOperationFailed);
 		}
@@ -454,12 +537,21 @@ impl ElectrumChainSource {
 			&onchain_wallet,
 			&self.node_metrics,
 			&self.logger,
+			&self.sync_apply_lock,
 		);
 		if outcome.primary_applied {
 			log_info!(
 				self.logger,
 				"{} of primary on-chain wallet finished in {}ms.",
 				if primary_incremental { "Incremental sync" } else { "Full sync" },
+				now.elapsed().as_millis()
+			);
+		}
+		if scope == OnchainSyncScope::Additional {
+			log_info!(
+				self.logger,
+				"Sync of {} additional on-chain wallets finished in {}ms.",
+				additional_accounts.len(),
 				now.elapsed().as_millis()
 			);
 		}
@@ -480,7 +572,14 @@ impl ElectrumChainSource {
 			}
 		}
 
-		Ok(super::WalletSyncOutcome::new(outcome.events, outcome.error))
+		Ok(super::WalletSyncOutcome {
+			events: outcome.events,
+			evicted_txids: outcome.evicted_txids,
+			error: outcome.error,
+			synced_accounts: outcome.synced_accounts,
+			skipped: false,
+			waited: false,
+		})
 	}
 
 	pub(crate) async fn sync_lightning_wallet(
@@ -718,7 +817,8 @@ impl ElectrumRuntimeStatus {
 	}
 }
 
-/// The connection shared by wallet sync, fee updates, balance lookups and broadcasts.
+/// One Electrum connection. The main one is shared by primary wallet sync, fee updates, balance
+/// lookups and broadcasts; additional wallets sync over a second one.
 struct MainElectrumClient {
 	electrum_client: Arc<ElectrumClient>,
 	bdk_electrum_client: Arc<BdkElectrumClient<Arc<ElectrumClient>>>,
@@ -733,11 +833,16 @@ impl MainElectrumClient {
 	}
 }
 
+/// A replaceable Electrum connection: a call that finds it broken swaps in a new one.
+type ElectrumConnection = Arc<RwLock<Arc<MainElectrumClient>>>;
+
 struct ElectrumRuntimeClient {
 	// electrum-client only reconnects a `Client` once no other call holds it, and a call left
 	// waiting on a dropped connection can hold it forever. A call that finds the connection
 	// broken therefore replaces the whole client instead of relying on that internal reconnect.
-	main_client: Arc<RwLock<Arc<MainElectrumClient>>>,
+	main_client: ElectrumConnection,
+	// Opened on the first sync of additional wallets, so nodes without them keep two connections.
+	additional_client: tokio::sync::OnceCell<ElectrumConnection>,
 	connect_main: Arc<dyn Fn() -> Result<MainElectrumClient, ElectrumError> + Send + Sync>,
 	tx_sync: Arc<ElectrumSyncClient<Arc<Logger>>>,
 	runtime_handle: Handle,
@@ -787,6 +892,7 @@ impl ElectrumRuntimeClient {
 			Arc::new(move || MainElectrumClient::connect(&server_url, &electrum_config));
 		Ok(Self {
 			main_client: Arc::new(RwLock::new(Arc::new(main_client))),
+			additional_client: tokio::sync::OnceCell::new(),
 			connect_main,
 			tx_sync,
 			runtime_handle,
@@ -804,12 +910,82 @@ impl ElectrumRuntimeClient {
 		Arc::clone(&self.main_client.read().unwrap())
 	}
 
-	/// Starts replacing `failed` with a client on a new connection, unless another caller already
-	/// did. The task reports whether the current client differs from `failed`. Callers never wait
-	/// past their own deadline for it: a dropped handle keeps reconnecting in the background.
+	fn main_connection(&self) -> ElectrumConnection {
+		Arc::clone(&self.main_client)
+	}
+
+	async fn additional_connection(&self) -> Result<ElectrumConnection, Error> {
+		let connection = self
+			.additional_client
+			.get_or_try_init(|| async {
+				let connect = Arc::clone(&self.connect_main);
+				let client = self
+					.runtime_handle
+					.spawn_blocking(move || connect())
+					.await
+					.map_err(|_| Error::ConnectionFailed)?
+					.map_err(|e| {
+						log_error!(
+							self.logger,
+							"Failed to connect to Electrum server for additional wallets: {}",
+							e
+						);
+						Error::ConnectionFailed
+					})?;
+				Ok::<_, Error>(Arc::new(RwLock::new(Arc::new(client))))
+			})
+			.await?;
+
+		// Only additional syncs use this connection, so it idles between passes, and a server or
+		// NAT may have dropped it meanwhile. Find out before the pass, and reconnect if so.
+		let client = Arc::clone(&connection.read().unwrap());
+		let electrum_client = Arc::clone(&client.electrum_client);
+		// Bounded like a sync request: electrum-client retries a hung ping at its socket timeout.
+		let deadline = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
+		let ping = tokio::time::timeout(
+			deadline,
+			self.runtime_handle.spawn_blocking(move || electrum_client.ping()),
+		)
+		.await;
+		// Any failure counts: a ping that timed out on an idle connection means a hung one.
+		let failure = match ping {
+			Ok(Ok(Ok(_))) => None,
+			Ok(Ok(Err(e))) => Some(e.to_string()),
+			Ok(Err(e)) => Some(e.to_string()),
+			Err(_) => Some("timed out".to_owned()),
+		};
+		if let Some(e) = failure {
+			log_info!(self.logger, "Additional wallets' Electrum connection failed a ping: {}", e);
+			if !self.replace_connection(connection, &client).await {
+				return Err(Error::ConnectionFailed);
+			}
+		}
+		Ok(Arc::clone(connection))
+	}
+
+	/// Replaces `used` in `connection`, unless another caller already did, within a sync request's
+	/// deadline. Returns whether `connection` now holds another client.
+	async fn replace_connection(
+		&self, connection: &ElectrumConnection, used: &Arc<MainElectrumClient>,
+	) -> bool {
+		let deadline = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
+		let reconnect = tokio::time::timeout(deadline, self.reconnect_client(connection, used));
+		matches!(reconnect.await, Ok(Ok(true)))
+	}
+
 	fn reconnect_main_client(&self, failed: &Arc<MainElectrumClient>) -> JoinHandle<bool> {
+		self.reconnect_client(&self.main_client, failed)
+	}
+
+	/// Starts replacing `failed` in `connection` with a client on a new connection, unless another
+	/// caller already did. The task reports whether the current client differs from `failed`.
+	/// Callers never wait past their own deadline for it: a dropped handle keeps reconnecting in
+	/// the background.
+	fn reconnect_client(
+		&self, connection: &ElectrumConnection, failed: &Arc<MainElectrumClient>,
+	) -> JoinHandle<bool> {
 		let (main_client, connect_main, logger, failed) = (
-			Arc::clone(&self.main_client),
+			Arc::clone(connection),
 			Arc::clone(&self.connect_main),
 			Arc::clone(&self.logger),
 			Arc::clone(failed),
@@ -912,11 +1088,11 @@ impl ElectrumRuntimeClient {
 	}
 
 	async fn get_full_scan_wallet_update(
-		&self, request: BdkFullScanRequest<BdkKeyChainKind>,
+		&self, connection: &ElectrumConnection, main_client: Arc<MainElectrumClient>,
+		request: BdkFullScanRequest<BdkKeyChainKind>,
 		cached_txs: impl IntoIterator<Item = impl Into<Arc<Transaction>>>,
 		settings: FullScanSettings, timeout: Duration,
 	) -> Result<BdkFullScanResponse<BdkKeyChainKind>, Error> {
-		let main_client = self.main_client();
 		let bdk_electrum_client = Arc::clone(&main_client.bdk_electrum_client);
 		bdk_electrum_client.populate_tx_cache(cached_txs);
 
@@ -940,7 +1116,7 @@ impl ElectrumRuntimeClient {
 			Err(e) => {
 				log_error!(self.logger, "Sync of on-chain wallet failed: {}", e);
 				if electrum_connection_broken(&e) {
-					drop(self.reconnect_main_client(&main_client));
+					drop(self.reconnect_client(connection, &main_client));
 				}
 				Err(Error::WalletOperationFailed)
 			},
@@ -948,11 +1124,11 @@ impl ElectrumRuntimeClient {
 	}
 
 	async fn get_incremental_sync_wallet_update(
-		&self, request: BdkSyncRequest<(BdkKeyChainKind, u32)>,
+		&self, connection: &ElectrumConnection, main_client: Arc<MainElectrumClient>,
+		request: BdkSyncRequest<(BdkKeyChainKind, u32)>,
 		cached_txs: impl IntoIterator<Item = impl Into<Arc<Transaction>>>, batch_size: usize,
 		timeout: Duration,
 	) -> Result<BdkSyncResponse, Error> {
-		let main_client = self.main_client();
 		let bdk_electrum_client = Arc::clone(&main_client.bdk_electrum_client);
 		bdk_electrum_client.populate_tx_cache(cached_txs);
 
@@ -976,7 +1152,7 @@ impl ElectrumRuntimeClient {
 			Err(e) => {
 				log_error!(self.logger, "Incremental sync of on-chain wallet failed: {}", e);
 				if electrum_connection_broken(&e) {
-					drop(self.reconnect_main_client(&main_client));
+					drop(self.reconnect_client(connection, &main_client));
 				}
 				Err(Error::WalletOperationFailed)
 			},
@@ -1277,17 +1453,17 @@ impl Filter for ElectrumRuntimeClient {
 
 #[cfg(test)]
 mod tests {
-	use bitcoin::hashes::Hash;
 	use std::io::{BufRead, BufReader, Write};
 	use std::net::TcpListener;
 	use std::panic::{catch_unwind, AssertUnwindSafe};
 	use std::process::Command;
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 	use std::sync::mpsc::{self, sync_channel};
 	use std::thread;
 	use std::time::Instant;
 
 	use bitcoin::blockdata::constants::genesis_block;
+	use bitcoin::hashes::Hash;
 
 	use super::*;
 	use crate::logger::Logger;
@@ -1649,6 +1825,202 @@ mod tests {
 	}
 
 	#[test]
+	fn additional_wallets_get_their_own_connection_opened_once() {
+		let server = FakeElectrumServer::start();
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+		let client = test_runtime_client(&server, &runtime, logger);
+
+		let additional = runtime.block_on(client.additional_connection()).unwrap();
+		assert!(!Arc::ptr_eq(&additional.read().unwrap(), &client.main_client()));
+		let again = runtime.block_on(client.additional_connection()).unwrap();
+		assert!(Arc::ptr_eq(&additional, &again));
+	}
+
+	const ANSWER_PINGS: u8 = 0;
+	const DROP_PINGS: u8 = 1;
+	const IGNORE_PINGS: u8 = 2;
+
+	// Answers every request, but drops the connection on a ping or leaves it unanswered as
+	// `ping_mode` says.
+	fn start_ping_server(ping_mode: Arc<AtomicU8>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("tcp://{}", listener.local_addr().unwrap());
+		thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(stream) = stream else { return };
+				let ping_mode = Arc::clone(&ping_mode);
+				thread::spawn(move || {
+					let mut writer = stream.try_clone().unwrap();
+					let mut reader = BufReader::new(stream);
+					let mut line = String::new();
+					while reader.read_line(&mut line).unwrap_or(0) > 0 {
+						let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+						line.clear();
+						if request["method"] == "server.ping" {
+							match ping_mode.load(Ordering::SeqCst) {
+								DROP_PINGS => return,
+								IGNORE_PINGS => continue,
+								_ => {},
+							}
+						}
+						let response = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": null });
+						if writeln!(writer, "{}", response).is_err() {
+							return;
+						}
+					}
+				});
+			}
+		});
+		url
+	}
+
+	fn ping_server_client(url: String, runtime: &Runtime) -> ElectrumRuntimeClient {
+		let logger = Arc::new(Logger::new_log_facade());
+		ElectrumRuntimeClient::new(
+			url,
+			runtime.handle().clone(),
+			Arc::new(Config::default()),
+			logger,
+			2,
+		)
+		.unwrap()
+	}
+
+	#[test]
+	fn additional_connection_reconnects_after_a_failed_ping() {
+		let ping_mode = Arc::new(AtomicU8::new(ANSWER_PINGS));
+		let runtime = Runtime::new(Arc::new(Logger::new_log_facade())).unwrap();
+		let client = ping_server_client(start_ping_server(Arc::clone(&ping_mode)), &runtime);
+		let connection = runtime.block_on(client.additional_connection()).unwrap();
+
+		// A dropped connection, then a hung one whose ping times out: both get replaced,
+		// electrum-client's own retries failing too.
+		for failure in [DROP_PINGS, IGNORE_PINGS] {
+			let before = Arc::clone(&connection.read().unwrap());
+			ping_mode.store(failure, Ordering::SeqCst);
+			let again = runtime.block_on(client.additional_connection()).unwrap();
+			ping_mode.store(ANSWER_PINGS, Ordering::SeqCst);
+
+			assert!(Arc::ptr_eq(&connection, &again));
+			let replaced = Arc::clone(&again.read().unwrap());
+			assert!(!Arc::ptr_eq(&before, &replaced));
+			assert!(replaced.electrum_client.ping().is_ok());
+		}
+	}
+
+	#[test]
+	fn timed_out_connection_is_replaced_before_the_next_wallet() {
+		let ping_mode = Arc::new(AtomicU8::new(ANSWER_PINGS));
+		let runtime = Runtime::new(Arc::new(Logger::new_log_facade())).unwrap();
+		let mut client = ping_server_client(start_ping_server(Arc::clone(&ping_mode)), &runtime);
+		let connection = runtime.block_on(client.additional_connection()).unwrap();
+
+		let used = Arc::clone(&connection.read().unwrap());
+		assert!(runtime.block_on(client.replace_connection(&connection, &used)));
+		let replaced = Arc::clone(&connection.read().unwrap());
+		assert!(!Arc::ptr_eq(&used, &replaced));
+		// Already replaced by another caller: nothing more to do.
+		assert!(runtime.block_on(client.replace_connection(&connection, &used)));
+		assert!(Arc::ptr_eq(&replaced, &connection.read().unwrap()));
+
+		client.connect_main =
+			Arc::new(|| Err(ElectrumError::IOError(std::io::ErrorKind::ConnectionRefused.into())));
+		assert!(!runtime.block_on(client.replace_connection(&connection, &replaced)));
+	}
+
+	// Drives the additional wallets' loop with fake syncs: `outcomes` gives each wallet's result,
+	// `replaced` what replacing the connection returns. A timed-out sync also moves the connection
+	// to another client, as a background reconnect would. Returns the results and the calls in
+	// order.
+	fn run_additional_wallets(
+		outcomes: Vec<(u32, Result<(), Error>)>, replaced: bool,
+	) -> (Vec<(u32, Result<(), Error>)>, Vec<String>) {
+		let calls = Arc::new(Mutex::new(Vec::new()));
+		let client = Arc::new(Mutex::new(1u32));
+		let (sync_calls, replace_calls, current, swapped) =
+			(Arc::clone(&calls), Arc::clone(&calls), Arc::clone(&client), Arc::clone(&client));
+		let outcomes: HashMap<u32, Result<(), Error>> = outcomes.into_iter().collect();
+		let mut wallets: Vec<u32> = outcomes.keys().copied().collect();
+		wallets.sort();
+		let results = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+			sync_additional_wallets_in_turn(
+				wallets.into_iter().map(|w| (w, ())),
+				move || Arc::new(*current.lock().unwrap()),
+				move |wallet, (), client_used: Arc<u32>| {
+					sync_calls.lock().unwrap().push(format!("sync {} on {}", wallet, client_used));
+					let result = outcomes[&wallet];
+					if result == Err(Error::WalletOperationTimeout) {
+						*swapped.lock().unwrap() += 1;
+					}
+					async move { result }
+				},
+				move |client_used: Arc<u32>| {
+					replace_calls.lock().unwrap().push(format!("replace {}", client_used));
+					if replaced {
+						*client.lock().unwrap() += 1;
+					}
+					async move { replaced }
+				},
+			),
+		);
+		let calls = calls.lock().unwrap().clone();
+		(results, calls)
+	}
+
+	#[test]
+	fn timed_out_wallet_gets_its_connection_replaced_before_the_next_wallet() {
+		let (results, calls) = run_additional_wallets(
+			vec![(1, Err(Error::WalletOperationTimeout)), (2, Ok(()))],
+			true,
+		);
+		// The client the timed-out call used is replaced, not the one the connection moved to.
+		assert_eq!(calls, ["sync 1 on 1", "replace 1", "sync 2 on 3"]);
+		assert_eq!(results, [(1, Err(Error::WalletOperationTimeout)), (2, Ok(()))]);
+	}
+
+	#[test]
+	fn remaining_wallets_fail_unsynced_when_the_connection_cannot_be_replaced() {
+		let (results, calls) = run_additional_wallets(
+			vec![(1, Err(Error::WalletOperationTimeout)), (2, Ok(())), (3, Ok(()))],
+			false,
+		);
+		assert_eq!(calls, ["sync 1 on 1", "replace 1"]);
+		assert_eq!(
+			results,
+			[
+				(1, Err(Error::WalletOperationTimeout)),
+				(2, Err(Error::ConnectionFailed)),
+				(3, Err(Error::ConnectionFailed)),
+			]
+		);
+	}
+
+	#[test]
+	fn only_a_timeout_replaces_the_additional_connection() {
+		let (results, calls) =
+			run_additional_wallets(vec![(1, Err(Error::WalletOperationFailed)), (2, Ok(()))], true);
+		assert_eq!(calls, ["sync 1 on 1", "sync 2 on 1"]);
+		assert_eq!(results, [(1, Err(Error::WalletOperationFailed)), (2, Ok(()))]);
+	}
+
+	#[test]
+	fn additional_pass_fails_when_its_connection_cannot_be_replaced() {
+		let ping_mode = Arc::new(AtomicU8::new(ANSWER_PINGS));
+		let runtime = Runtime::new(Arc::new(Logger::new_log_facade())).unwrap();
+		let mut client = ping_server_client(start_ping_server(Arc::clone(&ping_mode)), &runtime);
+		runtime.block_on(client.additional_connection()).unwrap();
+
+		ping_mode.store(DROP_PINGS, Ordering::SeqCst);
+		client.connect_main =
+			Arc::new(|| Err(ElectrumError::IOError(std::io::ErrorKind::ConnectionRefused.into())));
+		assert_eq!(
+			runtime.block_on(client.additional_connection()).err(),
+			Some(Error::ConnectionFailed)
+		);
+	}
+
+	#[test]
 	fn electrum_connection_counts_as_broken_only_after_it_was_closed_or_reset() {
 		let pipe = || ElectrumError::IOError(std::io::ErrorKind::BrokenPipe.into());
 		let reset =
@@ -1976,6 +2348,31 @@ mod tests {
 
 		assert_eq!(additional_wallet_incremental_batch_size(0, settings), 5);
 		assert_eq!(additional_wallet_incremental_batch_size(1, settings), 100);
+	}
+
+	#[test]
+	fn additional_wallets_get_their_own_deadline() {
+		let settings = FullScanSettings { stop_gap: 20, batch_size: 5 };
+		let account = |account_index| crate::config::OnchainWalletAccount {
+			address_type: crate::config::AddressType::NativeSegwit,
+			account_index,
+		};
+		let incremental =
+			|| super::super::WalletSyncRequest::Incremental(BdkSyncRequest::builder().build());
+		let full_scan = super::super::WalletSyncRequest::FullScan(
+			BdkFullScanRequest::builder()
+				.spks_for_keychain(BdkKeyChainKind::External, Vec::new())
+				.spks_for_keychain(BdkKeyChainKind::Internal, Vec::new())
+				.build(),
+		);
+		let base = Duration::from_secs(BDK_WALLET_SYNC_TIMEOUT_SECS);
+
+		assert_eq!(additional_wallet_sync_timeout(account(0), &incremental(), settings), base);
+		assert_eq!(additional_wallet_sync_timeout(account(1), &incremental(), settings), base);
+		assert_eq!(
+			additional_wallet_sync_timeout(account(1), &full_scan, settings),
+			Duration::from_secs(28)
+		);
 	}
 
 	#[test]

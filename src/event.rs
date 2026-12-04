@@ -174,11 +174,11 @@ impl TxOutput {
 
 /// Describes what component is being synchronized.
 ///
-/// Note: Currently, only `OnchainWallet` sync completion events are emitted.
-/// `LightningWallet` and `FeeRateCache` variants are reserved for future use.
+/// Note: Currently, only `OnchainWallet` and `AdditionalOnchainWallets` sync completion events are
+/// emitted. `LightningWallet` and `FeeRateCache` variants are reserved for future use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncType {
-	/// Synchronizing the onchain wallet (checking for new transactions and confirmations).
+	/// Synchronizing the primary onchain wallet (checking for new transactions and confirmations).
 	OnchainWallet,
 	/// Synchronizing the Lightning wallet (updating channel states and commitments).
 	///
@@ -188,12 +188,18 @@ pub enum SyncType {
 	///
 	/// Reserved for future use - not currently emitted.
 	FeeRateCache,
+	/// Synchronizing the additional onchain wallets: monitored address types and derived accounts.
+	///
+	/// They sync apart from the primary wallet, on their own interval. Emitted only for a pass that
+	/// synced at least one of them, so a node without additional wallets never emits it.
+	AdditionalOnchainWallets,
 }
 
 impl_writeable_tlv_based_enum!(SyncType,
 	(0, OnchainWallet) => {},
 	(1, LightningWallet) => {},
 	(2, FeeRateCache) => {},
+	(3, AdditionalOnchainWallets) => {},
 );
 
 /// An event emitted by [`Node`], which should be handled by the user.
