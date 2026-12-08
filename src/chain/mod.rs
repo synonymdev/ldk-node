@@ -1057,21 +1057,33 @@ impl ChainSource {
 		)
 	}
 
-	/// Starts the chain source. `lightning_idle` says the node has no channel, channel monitor or
+	/// Starts the chain source. `nothing_to_watch` says the node has no channel, channel monitor or
 	/// tracked sweeper output: Electrum then opens the connection of its Lightning sync when that
 	/// sync first runs rather than here.
 	pub(crate) fn start(
-		&self, runtime_handle: tokio::runtime::Handle, lightning_idle: bool,
+		&self, runtime_handle: tokio::runtime::Handle, nothing_to_watch: bool,
 	) -> Result<(), Error> {
 		match &self.kind {
 			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.start(runtime_handle, lightning_idle)?
+				electrum_chain_source.start(runtime_handle, nothing_to_watch)?
 			},
 			_ => {
 				// Nothing to do for other chain sources.
 			},
 		}
 		Ok(())
+	}
+
+	/// Whether the Electrum connection of the Lightning sync is open, `None` for other sources or
+	/// before `start`.
+	#[cfg(test)]
+	pub(crate) fn electrum_tx_sync_connected(&self) -> Option<bool> {
+		match &self.kind {
+			ChainSourceKind::Electrum(electrum_chain_source) => {
+				electrum_chain_source.tx_sync_connected()
+			},
+			_ => None,
+		}
 	}
 
 	pub(crate) fn stop(&self) {

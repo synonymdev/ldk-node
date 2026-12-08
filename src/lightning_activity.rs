@@ -5,29 +5,39 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-//! Tracks whether the node has anything Lightning to do, so that network work which only serves
-//! Lightning can wait for the first channel.
+//! Tracks whether the node has a channel to route over, so that network work which only serves
+//! routing can wait for the first channel.
 //!
-//! Only work that serves routing is deferred: Rapid Gossip Sync and the external pathfinding
-//! scores sync. Chain syncing of the channel manager, the chain monitor and the output sweeper
-//! never is.
+//! Two conditions are told apart:
+//! - Routing work, i.e. Rapid Gossip Sync and the external pathfinding scores sync, is deferred
+//!   while the node has no channel, see [`is_routing_idle`]. Closed channels' monitors and outputs
+//!   left to sweep do not count: claiming and sweeping happen on chain and need no route.
+//! - Chain syncing of the channel manager, the chain monitor and the output sweeper is never
+//!   deferred. Only the moment its Electrum connection is opened depends on whether there is
+//!   anything to watch, see [`has_nothing_to_watch`].
 
 use tokio::sync::watch;
 
-/// Returns whether a node holding this state has nothing Lightning to route for or to watch: no
+/// Returns whether a node with this many channels, in any state and pending ones included, has
+/// nothing to route over, so that the syncs which only serve routing can wait.
+pub(crate) fn is_routing_idle(num_channels: usize) -> bool {
+	num_channels == 0
+}
+
+/// Returns whether a node holding this state has nothing on chain to watch for Lightning: no
 /// channel in any state (pending ones included), no channel monitor (a closed channel keeps its
 /// monitor until it is fully resolved and archived) and no output the sweeper still tracks.
 ///
-/// Any one of them being present makes the node behave exactly as if nothing were deferred.
-pub(crate) fn is_lightning_idle(
+/// Any one of them being present makes the node connect its Lightning chain sync in `start`.
+pub(crate) fn has_nothing_to_watch(
 	num_channels: usize, num_channel_monitors: usize, num_tracked_sweeper_outputs: usize,
 ) -> bool {
 	num_channels == 0 && num_channel_monitors == 0 && num_tracked_sweeper_outputs == 0
 }
 
-/// Whether the node has had anything Lightning to do since it was started.
+/// Whether the node has had a channel since it was started.
 ///
-/// Starts out active, so nothing is deferred unless [`Self::reset`] says the node is idle.
+/// Starts out active, so nothing is deferred unless [`Self::reset`] says the node has none.
 pub(crate) struct LightningActivity {
 	active: watch::Sender<bool>,
 }
@@ -78,15 +88,23 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn idle_only_without_channels_monitors_and_tracked_outputs() {
-		assert!(is_lightning_idle(0, 0, 0));
+	fn nothing_to_watch_only_without_channels_monitors_and_tracked_outputs() {
+		assert!(has_nothing_to_watch(0, 0, 0));
 		// An open or pending channel.
-		assert!(!is_lightning_idle(1, 0, 0));
+		assert!(!has_nothing_to_watch(1, 0, 0));
 		// A closed channel whose monitor is not archived yet.
-		assert!(!is_lightning_idle(0, 1, 0));
+		assert!(!has_nothing_to_watch(0, 1, 0));
 		// A closed channel's output still awaiting its sweep.
-		assert!(!is_lightning_idle(0, 0, 1));
-		assert!(!is_lightning_idle(2, 2, 3));
+		assert!(!has_nothing_to_watch(0, 0, 1));
+		assert!(!has_nothing_to_watch(2, 2, 3));
+	}
+
+	#[test]
+	fn routing_is_idle_exactly_without_channels() {
+		// Monitors and tracked outputs of closed channels are no input: they need no route.
+		assert!(is_routing_idle(0));
+		assert!(!is_routing_idle(1));
+		assert!(!is_routing_idle(5));
 	}
 
 	#[test]

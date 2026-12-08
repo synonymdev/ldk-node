@@ -63,8 +63,7 @@ use crate::io::lnurl_auth_jwt::KeyDomainLnurlAuthProvider;
 use crate::io::local_graph_store::read_local_graph_cache;
 use crate::io::sqlite_store::SqliteStore;
 use crate::io::utils::{
-	read_external_pathfinding_scores_from_local_cache, read_network_graph, read_node_metrics,
-	read_payments_async, write_node_metrics,
+	read_network_graph, read_node_metrics, read_payments_async, write_node_metrics,
 };
 use crate::io::vss_store::{StoreFence, VssStore};
 use crate::io::{
@@ -2259,16 +2258,9 @@ fn build_with_store_internal(
 
 	let scorer = Arc::new(Mutex::new(CombinedScorer::new(local_scorer)));
 
-	// Merge the external pathfinding scores cached in the storage directory. They are never read
-	// from the `KVStore`, which may be remote: without a usable local cache the scores sync
-	// fetches them again.
-	if let Some(external_scores) = read_external_pathfinding_scores_from_local_cache(
-		&config.storage_dir_path,
-		Arc::clone(&logger),
-	) {
-		scorer.lock().unwrap().merge(external_scores, cur_time);
-		log_trace!(logger, "External scores from cache merged successfully");
-	}
+	// External pathfinding scores are not cached anywhere: the scores sync downloads them again
+	// once the node has a channel. A copy an earlier version stored in the `KVStore` is not read,
+	// and is removed in the background after start.
 
 	let scoring_fee_params = config
 		.scoring_fee_params
