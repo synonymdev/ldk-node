@@ -7,8 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,11 +55,16 @@ use crate::NodeMetrics;
 const ELECTRUM_CLIENT_NUM_RETRIES: u8 = 3;
 
 // How often `start` tries to open a connection before it fails. The attempts share one deadline,
-// the configured connection timeout, so a start waits about that long for each connection it
-// opens, as it did with a single attempt.
+// the configured connection timeout plus the margin below, so a start waits about that long for
+// each connection it opens, as it did with a single attempt.
 const ELECTRUM_START_CONNECT_ATTEMPTS: u32 = 3;
 
-// The wait before the second attempt; each later one waits twice as long as the one before.
+// Added to the configured connection timeout for the attempts' shared deadline. The timeout bounds
+// the TCP connect alone, so a slow name lookup followed by a slow connect, which a single attempt
+// survived, still fits.
+const ELECTRUM_START_CONNECT_DNS_MARGIN: Duration = Duration::from_secs(3);
+
+// The wait before the next attempt after one failed; each later one waits twice as long.
 const ELECTRUM_START_CONNECT_BACKOFF: Duration = Duration::from_millis(500);
 
 // Whether another attempt may fix a failed connect: the network or the server failed, rather than
@@ -78,6 +84,10 @@ enum ConnectFailure<E> {
 	Failed(E),
 	/// The attempts' shared deadline passed while one was still under way.
 	DeadlineExceeded,
+	/// An attempt panicked instead of returning.
+	Panicked,
+	/// Too many earlier attempts are still under way, or no thread could be started.
+	TooManyPending,
 }
 
 impl<E: Display> Display for ConnectFailure<E> {
@@ -85,55 +95,127 @@ impl<E: Display> Display for ConnectFailure<E> {
 		match self {
 			Self::Failed(e) => write!(f, "{}", e),
 			Self::DeadlineExceeded => write!(f, "connection timed out"),
+			Self::Panicked => write!(f, "the connection attempt panicked"),
+			Self::TooManyPending => {
+				write!(f, "too many earlier connection attempts are still under way")
+			},
 		}
 	}
 }
 
-/// Runs `connect` until it succeeds, `attempts` of it have failed, it fails with an error that
-/// is not `retryable`, or `total_timeout` has passed since the call. Waits `backoff` before the
-/// second attempt and twice as long before each later one, logging every retry.
+/// Counts the connect threads that have not ended, attempts left behind at a deadline included,
+/// and refuses new ones past `cap`: a server that never answers must not pile up threads over
+/// repeated starts.
+struct ConnectThreads {
+	running: AtomicUsize,
+	cap: usize,
+}
+
+impl ConnectThreads {
+	const fn new(cap: usize) -> Self {
+		Self { running: AtomicUsize::new(0), cap }
+	}
+
+	fn try_begin(&'static self) -> Option<ConnectThreadGuard> {
+		self.running
+			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+				(running < self.cap).then_some(running + 1)
+			})
+			.ok()
+			.map(|_| ConnectThreadGuard(self))
+	}
+}
+
+struct ConnectThreadGuard(&'static ConnectThreads);
+
+impl Drop for ConnectThreadGuard {
+	fn drop(&mut self) {
+		self.0.running.fetch_sub(1, Ordering::AcqRel);
+	}
+}
+
+// Each attempt ends by its socket timeout at the latest, so only attempts of the last few starts
+// can be under way at once.
+static ELECTRUM_CONNECT_THREADS: ConnectThreads = ConnectThreads::new(16);
+
+enum ConnectAttempt<T, E> {
+	Done(Result<T, E>),
+	Panicked,
+}
+
+/// Runs `connect` until it succeeds, `attempts` of it have been made, it fails with an error that
+/// is not `retryable`, or `total_timeout` has passed since the call.
 ///
-/// All attempts share the one deadline, so the caller waits about `total_timeout` at most: an
-/// attempt still under way at the deadline is left to end by its own socket timeout on its
-/// thread, and its connection is dropped. A retry therefore helps when an attempt fails fast
-/// (refused, reset, failed lookup); one that uses up the deadline is not followed by another.
+/// - An attempt that fails is followed by the next after `backoff`, twice as long each time.
+/// - An attempt that has neither connected nor failed after a third of `total_timeout` gets a
+///   second one alongside it, on a connection of its own, and whichever connects first is used.
+///   This is done once per call.
+///
+/// All attempts share the one deadline, so the caller waits about `total_timeout` at most. An
+/// attempt still under way when the call returns ends on its own thread, by its socket timeout
+/// at the latest, and its connection is dropped; `threads` bounds how many of those may exist.
 /// Blocks the calling thread.
 fn connect_with_retries<T: Send + 'static, E: Display + Send + 'static>(
-	what: &str, attempts: u32, backoff: Duration, total_timeout: Duration, logger: &Logger,
-	retryable: impl Fn(&E) -> bool, connect: Arc<dyn Fn() -> Result<T, E> + Send + Sync>,
+	what: &str, attempts: u32, backoff: Duration, total_timeout: Duration,
+	threads: &'static ConnectThreads, logger: &Logger, retryable: impl Fn(&E) -> bool,
+	connect: Arc<dyn Fn() -> Result<T, E> + Send + Sync>,
 ) -> Result<T, ConnectFailure<E>> {
 	let deadline = Instant::now() + total_timeout;
-	let mut wait = backoff;
-	let mut attempt = 1;
-	loop {
-		let (sender, receiver) = sync_channel(1);
-		let attempt_connect = Arc::clone(&connect);
-		let spawned = std::thread::Builder::new()
-			.name("electrum-connect".to_owned())
-			.spawn(move || drop(sender.send(attempt_connect())));
-		let res = match spawned {
-			Ok(_) => {
-				let remaining = deadline.saturating_duration_since(Instant::now());
-				match receiver.recv_timeout(remaining) {
-					Ok(res) => res,
-					Err(_) => return Err(ConnectFailure::DeadlineExceeded),
-				}
-			},
-			// No thread to run it on: connect here, bounded by the socket timeout alone.
-			Err(_) => connect(),
+	let hedge_after = total_timeout / 3;
+	let (sender, receiver) = channel();
+	let start_attempt = || {
+		let Some(guard) = threads.try_begin() else { return false };
+		let (connect, sender) = (Arc::clone(&connect), sender.clone());
+		let attempt = move || {
+			let _guard = guard;
+			let outcome = match catch_unwind(AssertUnwindSafe(|| connect())) {
+				Ok(res) => ConnectAttempt::Done(res),
+				Err(_) => ConnectAttempt::Panicked,
+			};
+			// Nobody listens anymore if the call has returned.
+			drop(sender.send(outcome));
 		};
-		match res {
-			Ok(connection) => {
-				if attempt > 1 {
-					log_info!(logger, "Connected to {} on attempt {}.", what, attempt);
+		std::thread::Builder::new().name("electrum-connect".to_owned()).spawn(attempt).is_ok()
+	};
+
+	if !start_attempt() {
+		return Err(ConnectFailure::TooManyPending);
+	}
+	let (mut started, mut under_way, mut hedged) = (1, 1, false);
+	let mut last_started = Instant::now();
+	let mut wait = backoff;
+	loop {
+		let now = Instant::now();
+		if now >= deadline {
+			return Err(ConnectFailure::DeadlineExceeded);
+		}
+		let may_hedge = !hedged && under_way == 1 && started < attempts;
+		let wake = if may_hedge { deadline.min(last_started + hedge_after) } else { deadline };
+		match receiver.recv_timeout(wake.saturating_duration_since(now)) {
+			Ok(ConnectAttempt::Done(Ok(connection))) => {
+				if started > 1 {
+					log_info!(logger, "Connected to {} after {} attempts.", what, started);
 				}
 				return Ok(connection);
 			},
-			Err(e) if attempt < attempts && retryable(&e) && Instant::now() + wait < deadline => {
+			Ok(ConnectAttempt::Done(Err(e))) => {
+				under_way -= 1;
+				if under_way > 0 {
+					log_warn!(
+						logger,
+						"An attempt to connect to {} failed: {}. Another is still under way.",
+						what,
+						e
+					);
+					continue;
+				}
+				if started >= attempts || !retryable(&e) || Instant::now() + wait >= deadline {
+					return Err(ConnectFailure::Failed(e));
+				}
 				log_warn!(
 					logger,
 					"Attempt {} of {} to connect to {} failed: {}. Retrying in {}ms.",
-					attempt,
+					started,
 					attempts,
 					what,
 					e,
@@ -141,9 +223,39 @@ fn connect_with_retries<T: Send + 'static, E: Display + Send + 'static>(
 				);
 				std::thread::sleep(wait);
 				wait = wait.saturating_mul(2);
-				attempt += 1;
+				if !start_attempt() {
+					return Err(ConnectFailure::Failed(e));
+				}
+				started += 1;
+				under_way = 1;
+				last_started = Instant::now();
 			},
-			Err(e) => return Err(ConnectFailure::Failed(e)),
+			Ok(ConnectAttempt::Panicked) => {
+				under_way -= 1;
+				log_error!(logger, "An attempt to connect to {} panicked.", what);
+				if under_way == 0 {
+					return Err(ConnectFailure::Panicked);
+				}
+			},
+			Err(RecvTimeoutError::Timeout) => {
+				if Instant::now() >= deadline {
+					return Err(ConnectFailure::DeadlineExceeded);
+				}
+				// Neither connected nor failed yet: try a second connection alongside.
+				hedged = true;
+				if start_attempt() {
+					started += 1;
+					under_way += 1;
+					log_info!(
+						logger,
+						"No connection to {} after {}ms, trying a second one alongside.",
+						what,
+						hedge_after.as_millis()
+					);
+				}
+			},
+			// Unreachable while `sender` is alive; an attempt that ended without reporting.
+			Err(RecvTimeoutError::Disconnected) => return Err(ConnectFailure::Panicked),
 		}
 	}
 }
@@ -1062,7 +1174,7 @@ impl ElectrumRuntimeClient {
 		Self::with_connectors(
 			connect_main,
 			connect_tx_sync_client,
-			Duration::from_secs(timeout as u64),
+			Duration::from_secs(timeout as u64) + ELECTRUM_START_CONNECT_DNS_MARGIN,
 			runtime_handle,
 			config,
 			logger,
@@ -1077,13 +1189,14 @@ impl ElectrumRuntimeClient {
 		connect_timeout: Duration, runtime_handle: Handle, config: Arc<Config>,
 		logger: Arc<Logger>, connect_tx_sync_now: bool,
 	) -> Result<Self, Error> {
-		// An attempt that fails at once, e.g. on a network that is busy while the app starts,
+		// An attempt that fails or stalls, e.g. on a network that is busy while the app starts,
 		// must not fail the start: retry within the time a single attempt may take.
 		let main_client = connect_with_retries(
 			"Electrum server",
 			ELECTRUM_START_CONNECT_ATTEMPTS,
 			ELECTRUM_START_CONNECT_BACKOFF,
 			connect_timeout,
+			&ELECTRUM_CONNECT_THREADS,
 			logger.as_ref(),
 			electrum_connect_retryable,
 			Arc::clone(&connect_main),
@@ -1122,6 +1235,7 @@ impl ElectrumRuntimeClient {
 				ELECTRUM_START_CONNECT_ATTEMPTS,
 				ELECTRUM_START_CONNECT_BACKOFF,
 				connect_timeout,
+				&ELECTRUM_CONNECT_THREADS,
 				logger.as_ref(),
 				electrum_connect_retryable,
 				connect_tx_sync_client,
@@ -2127,6 +2241,7 @@ mod tests {
 			attempts,
 			backoff,
 			total_timeout,
+			&ELECTRUM_CONNECT_THREADS,
 			&logger,
 			electrum_connect_retryable,
 			Arc::new(move || {
@@ -2187,31 +2302,44 @@ mod tests {
 		])));
 	}
 
-	#[test]
-	fn initial_connect_attempts_share_one_deadline() {
+	// Runs `connect_with_retries` with three attempts over `connect`, which gets the number of the
+	// attempt it runs as. Returns the result, the attempts made and the time taken.
+	fn connect_numbered(
+		total_timeout: Duration, threads: &'static ConnectThreads,
+		connect: impl Fn(usize) -> Result<u8, ElectrumError> + Send + Sync + 'static,
+	) -> (Result<u8, ConnectFailure<ElectrumError>>, usize, Duration) {
 		let logger = Logger::new_log_facade();
-		let total_timeout = Duration::from_millis(300);
-
-		// An attempt that outlasts the deadline is not waited for, and no other one follows.
 		let made = Arc::new(AtomicUsize::new(0));
 		let counted = Arc::clone(&made);
 		let started = Instant::now();
-		let res: Result<u8, ConnectFailure<ElectrumError>> = connect_with_retries(
+		let res = connect_with_retries(
 			"test server",
 			3,
 			Duration::from_millis(10),
 			total_timeout,
+			threads,
 			&logger,
 			electrum_connect_retryable,
-			Arc::new(move || {
-				counted.fetch_add(1, Ordering::SeqCst);
+			Arc::new(move || connect(counted.fetch_add(1, Ordering::SeqCst) + 1)),
+		);
+		(res, made.load(Ordering::SeqCst), started.elapsed())
+	}
+
+	#[test]
+	fn initial_connect_attempts_share_one_deadline() {
+		let total_timeout = Duration::from_millis(300);
+
+		// Attempts that outlast the deadline are not waited for: after the first stalls, one more
+		// is made alongside it, and no third.
+		let (res, made, elapsed) =
+			connect_numbered(total_timeout, &ELECTRUM_CONNECT_THREADS, |_| {
 				thread::sleep(Duration::from_secs(3));
 				Err(io_error(std::io::ErrorKind::TimedOut))
-			}),
-		);
+			});
 		assert!(matches!(res, Err(ConnectFailure::DeadlineExceeded)));
-		assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
-		assert_eq!(made.load(Ordering::SeqCst), 1);
+		assert!(elapsed >= total_timeout);
+		assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
+		assert_eq!(made, 2);
 
 		// A retry whose backoff would end past the deadline is not made: the error is returned.
 		let refused = || Err(io_error(std::io::ErrorKind::ConnectionRefused));
@@ -2221,6 +2349,78 @@ mod tests {
 		assert!(matches!(res, Err(ConnectFailure::Failed(ElectrumError::IOError(_)))));
 		assert_eq!(made, 1);
 		assert!(started.elapsed() < Duration::from_secs(2));
+	}
+
+	#[test]
+	fn stalled_initial_connect_is_hedged_with_a_second_attempt() {
+		// The first attempt neither connects nor fails; the one started alongside it connects.
+		let total_timeout = Duration::from_secs(3);
+		let (res, made, elapsed) =
+			connect_numbered(total_timeout, &ELECTRUM_CONNECT_THREADS, |attempt| {
+				if attempt == 1 {
+					thread::sleep(Duration::from_secs(4));
+					return Err(io_error(std::io::ErrorKind::TimedOut));
+				}
+				Ok(9)
+			});
+		assert_eq!((res.unwrap(), made), (9, 2));
+		// Started a third of the way to the deadline, and done well before it.
+		assert!(elapsed >= total_timeout / 3, "took {:?}", elapsed);
+		assert!(elapsed < total_timeout - Duration::from_millis(500), "took {:?}", elapsed);
+
+		// A first attempt that connects late still wins over a hedge that fails.
+		let (res, made, _) =
+			connect_numbered(Duration::from_secs(3), &ELECTRUM_CONNECT_THREADS, |attempt| {
+				if attempt == 1 {
+					thread::sleep(Duration::from_millis(1500));
+					return Ok(4);
+				}
+				Err(io_error(std::io::ErrorKind::ConnectionRefused))
+			});
+		assert_eq!((res.unwrap(), made), (4, 2));
+	}
+
+	#[test]
+	fn panicked_initial_connect_is_reported_as_such() {
+		let started = Instant::now();
+		let (res, made, _) = connect_numbered(AMPLE, &ELECTRUM_CONNECT_THREADS, |_| {
+			panic!("connect panicked");
+		});
+		assert!(matches!(res, Err(ConnectFailure::Panicked)));
+		assert_eq!(made, 1);
+		assert!(started.elapsed() < Duration::from_secs(5));
+	}
+
+	#[test]
+	fn connect_threads_left_under_way_are_capped() {
+		let threads: &'static ConnectThreads = Box::leak(Box::new(ConnectThreads::new(2)));
+		let (release, released) = mpsc::channel::<()>();
+		let released = Arc::new(Mutex::new(released));
+		let stall = move |_| {
+			let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(20));
+			Err(io_error(std::io::ErrorKind::TimedOut))
+		};
+
+		// A server that never answers leaves both of a call's attempts under way.
+		let (res, made, _) = connect_numbered(Duration::from_millis(300), threads, stall);
+		assert!(matches!(res, Err(ConnectFailure::DeadlineExceeded)));
+		assert_eq!((made, threads.running.load(Ordering::SeqCst)), (2, 2));
+
+		// At the cap, the next call fails at once instead of adding threads.
+		let started = Instant::now();
+		let (res, made, _) = connect_numbered(AMPLE, threads, |_| Ok(1));
+		assert!(matches!(res, Err(ConnectFailure::TooManyPending)));
+		assert_eq!(made, 0);
+		assert!(started.elapsed() < Duration::from_secs(1));
+
+		// Once the stalled attempts end, connecting works again.
+		drop(release);
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while threads.running.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(10));
+		}
+		let (res, _, _) = connect_numbered(AMPLE, threads, |_| Ok(1));
+		assert_eq!(res.unwrap(), 1);
 	}
 
 	// A client whose connections are refused `refusals` times each before they reach `server`.

@@ -574,12 +574,15 @@ impl Node {
 		}
 
 		// Earlier versions cached the external scores in the store. Nothing reads that copy
-		// anymore: remove it in the background, where it can neither delay nor fail the start.
+		// anymore: remove it in the background, where it can neither delay nor fail the start,
+		// until one removal has gone through.
 		let legacy_cache_store = Arc::clone(&self.kv_store);
 		let legacy_cache_logger = Arc::clone(&self.logger);
+		let legacy_cache_dir = self.config.storage_dir_path.clone();
 		self.runtime.spawn_cancellable_background_task(async move {
 			remove_legacy_external_pathfinding_scores_cache(
 				legacy_cache_store,
+				&legacy_cache_dir,
 				legacy_cache_logger,
 			)
 			.await;
@@ -2953,10 +2956,8 @@ mod tests {
 		node.start().unwrap();
 		assert!(node.status().is_running);
 
-		// No channel: the routing syncs stay parked. Nothing to watch either: the Lightning
-		// sync's connection was left to its first run.
+		// No channel: the routing syncs stay parked.
 		assert!(!node.lightning_activity.is_active());
-		assert_eq!(node.chain_source.electrum_tx_sync_connected(), Some(false));
 		thread::sleep(Duration::from_secs(1));
 		assert_eq!(test.rgs_requests.load(Ordering::SeqCst), 0);
 		assert_eq!(test.scores_requests.load(Ordering::SeqCst), 0);

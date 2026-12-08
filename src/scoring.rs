@@ -7,8 +7,8 @@ use lightning::util::ser::Readable;
 use lightning::{log_error, log_info, log_trace};
 
 use crate::config::{
-	EXTERNAL_PATHFINDING_SCORES_SYNC_INTERVAL, EXTERNAL_PATHFINDING_SCORES_SYNC_RETRY_BACKOFFS,
-	EXTERNAL_PATHFINDING_SCORES_SYNC_TIMEOUT_SECS,
+	EXTERNAL_PATHFINDING_SCORES_MAX_BODY_BYTES, EXTERNAL_PATHFINDING_SCORES_SYNC_INTERVAL,
+	EXTERNAL_PATHFINDING_SCORES_SYNC_RETRY_BACKOFFS, EXTERNAL_PATHFINDING_SCORES_SYNC_TIMEOUT_SECS,
 };
 use crate::lightning_activity::LightningActivityReceiver;
 use crate::logger::LdkLogger;
@@ -22,9 +22,9 @@ use crate::{write_node_metrics, DynStore, Logger, NodeMetrics, Scorer};
 /// that the node has a channel. The downloaded scores are merged in memory and stored nowhere:
 /// each start downloads them again. `kv_store` only receives the node metrics.
 ///
-/// With nothing cached, a node whose download fails routes on its own scores alone, so a failed
-/// sync is retried after [`EXTERNAL_PATHFINDING_SCORES_SYNC_RETRY_BACKOFFS`] rather than after the
-/// full interval.
+/// With nothing cached, a node whose download fails routes on its own scores alone, so a download
+/// that did not come through is retried after [`EXTERNAL_PATHFINDING_SCORES_SYNC_RETRY_BACKOFFS`]
+/// rather than after the full interval. An answer that is not usable scores waits the interval.
 pub fn setup_background_pathfinding_scores_sync(
 	url: String, scorer: Arc<Mutex<crate::types::Scorer>>, node_metrics: Arc<RwLock<NodeMetrics>>,
 	kv_store: Arc<DynStore>, logger: Arc<Logger>, runtime: Arc<RuntimeControl>,
@@ -67,11 +67,15 @@ pub fn setup_background_pathfinding_scores_sync(
 						Arc::clone(&kv_store),
 						&url,
 						Duration::from_secs(EXTERNAL_PATHFINDING_SCORES_SYNC_TIMEOUT_SECS),
+						EXTERNAL_PATHFINDING_SCORES_MAX_BODY_BYTES,
 					)
 					.await;
-					failed_syncs = if synced { 0 } else { failed_syncs + 1 };
+					// Only a download that did not come through is worth repeating soon. Scores
+					// the server did send but that cannot be used will not differ a minute later.
+					let unreachable = matches!(synced, ScoresSync::Unreachable);
+					failed_syncs = if unreachable { failed_syncs + 1 } else { 0 };
 					next_sync = next_scores_sync_delay(failed_syncs);
-					if !synced {
+					if unreachable {
 						log_info!(
 							logger,
 							"Retrying the external scores sync in {}s.",
@@ -84,8 +88,9 @@ pub fn setup_background_pathfinding_scores_sync(
 	});
 }
 
-/// The wait before the next sync: the regular interval after a success, and after `failed_syncs`
-/// failures in a row the backoff for that many, the last one from then on.
+/// The wait before the next sync: the regular interval after a download that came through, and
+/// after `failed_syncs` in a row that did not, the backoff for that many, the last one from then
+/// on.
 fn next_scores_sync_delay(failed_syncs: usize) -> Duration {
 	let backoffs = EXTERNAL_PATHFINDING_SCORES_SYNC_RETRY_BACKOFFS;
 	match failed_syncs.checked_sub(1) {
@@ -94,29 +99,78 @@ fn next_scores_sync_delay(failed_syncs: usize) -> Duration {
 	}
 }
 
-/// Downloads the scores at `url`, headers and body within `timeout` in total.
-async fn fetch_external_scores(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+/// How a scores sync ended.
+#[derive(Debug, PartialEq, Eq)]
+enum ScoresSync {
+	/// The scores were downloaded and merged.
+	Synced,
+	/// The download did not come through: no connection, a server error or a timeout.
+	Unreachable,
+	/// The server answered with something that is not usable scores.
+	Unusable,
+}
+
+#[derive(Debug)]
+enum ScoresFetchError {
+	/// The download did not come through; another try soon may.
+	Unreachable(String),
+	/// The server answered, with a response another try would get again.
+	Unusable(String),
+}
+
+/// Downloads the scores at `url`, headers and body within `timeout` in total, giving up on a body
+/// of more than `max_body_bytes`.
+async fn fetch_external_scores(
+	url: &str, timeout: Duration, max_body_bytes: usize,
+) -> Result<Vec<u8>, ScoresFetchError> {
 	let fetch = async {
-		let response = reqwest::get(url).await.map_err(|e| e.to_string())?;
-		let body = response.bytes().await.map_err(|e| e.to_string())?;
-		Ok::<_, String>(body.to_vec())
+		let mut response =
+			reqwest::get(url).await.map_err(|e| ScoresFetchError::Unreachable(e.to_string()))?;
+		let status = response.status();
+		if status.is_server_error() {
+			return Err(ScoresFetchError::Unreachable(format!("server answered {}", status)));
+		}
+		if !status.is_success() {
+			return Err(ScoresFetchError::Unusable(format!("server answered {}", status)));
+		}
+		let too_large =
+			|| ScoresFetchError::Unusable(format!("response exceeds {} bytes", max_body_bytes));
+		if response.content_length().is_some_and(|len| len > max_body_bytes as u64) {
+			return Err(too_large());
+		}
+		let mut body = Vec::new();
+		while let Some(chunk) =
+			response.chunk().await.map_err(|e| ScoresFetchError::Unreachable(e.to_string()))?
+		{
+			if body.len() + chunk.len() > max_body_bytes {
+				return Err(too_large());
+			}
+			body.extend_from_slice(&chunk);
+		}
+		Ok(body)
 	};
 	match tokio::time::timeout(timeout, fetch).await {
 		Ok(res) => res,
-		Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+		Err(_) => {
+			Err(ScoresFetchError::Unreachable(format!("timed out after {}s", timeout.as_secs())))
+		},
 	}
 }
 
-/// Downloads the scores and merges them into `scorer`. Returns whether it did.
+/// Downloads the scores and merges them into `scorer`.
 async fn sync_external_scores(
 	logger: &Logger, scorer: &Mutex<Scorer>, node_metrics: &RwLock<NodeMetrics>,
-	kv_store: Arc<DynStore>, url: &str, timeout: Duration,
-) -> bool {
-	let body = match fetch_external_scores(url, timeout).await {
+	kv_store: Arc<DynStore>, url: &str, timeout: Duration, max_body_bytes: usize,
+) -> ScoresSync {
+	let body = match fetch_external_scores(url, timeout, max_body_bytes).await {
 		Ok(body) => body,
-		Err(e) => {
+		Err(ScoresFetchError::Unreachable(e)) => {
 			log_error!(logger, "Failed to retrieve external scores update: {}", e);
-			return false;
+			return ScoresSync::Unreachable;
+		},
+		Err(ScoresFetchError::Unusable(e)) => {
+			log_error!(logger, "Failed to retrieve external scores update: {}", e);
+			return ScoresSync::Unusable;
 		},
 	};
 	let mut reader = Cursor::new(body);
@@ -133,11 +187,11 @@ async fn sync_external_scores(
 					log_error!(logger, "Persisting node metrics failed: {}", e);
 				});
 			log_trace!(logger, "External scores merged successfully");
-			true
+			ScoresSync::Synced
 		},
 		Err(e) => {
 			log_error!(logger, "Failed to parse external scores update: {}", e);
-			false
+			ScoresSync::Unusable
 		},
 	}
 }
@@ -149,7 +203,13 @@ mod tests {
 	use std::thread;
 	use std::time::Instant;
 
+	use lightning::routing::scoring::{
+		CombinedScorer, ProbabilisticScorer, ProbabilisticScoringDecayParameters,
+	};
+
 	use super::*;
+	use crate::io::test_utils::InMemoryStore;
+	use crate::types::Graph;
 
 	#[test]
 	fn failed_scores_syncs_are_retried_on_a_capped_backoff() {
@@ -165,9 +225,9 @@ mod tests {
 			.all(|backoff| *backoff < EXTERNAL_PATHFINDING_SCORES_SYNC_INTERVAL));
 	}
 
-	// Serves one HTTP response announcing `body`, sending all of it or, with `stall`, only its
-	// first half.
-	fn serve_scores(body: Vec<u8>, stall: bool) -> String {
+	// Serves one HTTP response with `status`, announcing `body` and sending all of it or, with
+	// `stall`, only its first half.
+	fn serve_scores(status: &'static str, body: Vec<u8>, stall: bool) -> String {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}/scores", listener.local_addr().unwrap());
 		thread::spawn(move || {
@@ -175,13 +235,15 @@ mod tests {
 			let mut request = [0u8; 1024];
 			let _ = stream.read(&mut request);
 			let header = format!(
-				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				"HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				status,
 				body.len()
 			);
-			stream.write_all(header.as_bytes()).unwrap();
 			let sent = if stall { body.len() / 2 } else { body.len() };
-			stream.write_all(&body[..sent]).unwrap();
-			stream.flush().unwrap();
+			// The client may hang up early, e.g. on a body it finds too large.
+			let _ = stream.write_all(header.as_bytes());
+			let _ = stream.write_all(&body[..sent]);
+			let _ = stream.flush();
 			if stall {
 				// Keep the connection open without the rest of the body.
 				thread::sleep(Duration::from_secs(10));
@@ -190,21 +252,103 @@ mod tests {
 		url
 	}
 
+	const MAX_BODY: usize = 1024 * 1024;
+
 	#[tokio::test]
 	async fn scores_fetch_returns_the_whole_body() {
 		let body = vec![7u8; 64 * 1024];
-		let url = serve_scores(body.clone(), false);
-		let fetched = fetch_external_scores(&url, Duration::from_secs(10)).await;
+		let url = serve_scores("200 OK", body.clone(), false);
+		let fetched = fetch_external_scores(&url, Duration::from_secs(10), MAX_BODY).await;
 		assert_eq!(fetched.unwrap(), body);
 	}
 
 	#[tokio::test]
 	async fn scores_fetch_deadline_covers_the_body() {
 		// The headers arrive at once; the body never completes.
-		let url = serve_scores(vec![7u8; 64 * 1024], true);
+		let url = serve_scores("200 OK", vec![7u8; 64 * 1024], true);
 		let started = Instant::now();
-		let fetched = fetch_external_scores(&url, Duration::from_millis(500)).await;
-		assert!(fetched.unwrap_err().contains("timed out"));
+		let fetched = fetch_external_scores(&url, Duration::from_millis(500), MAX_BODY).await;
+		assert!(
+			matches!(fetched, Err(ScoresFetchError::Unreachable(e)) if e.contains("timed out"))
+		);
 		assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+	}
+
+	#[tokio::test]
+	async fn scores_fetch_gives_up_on_a_body_past_the_cap() {
+		// Announced as too large: refused before any of the body is read.
+		let url = serve_scores("200 OK", vec![7u8; 64 * 1024], false);
+		let fetched = fetch_external_scores(&url, Duration::from_secs(10), 1024).await;
+		assert!(matches!(fetched, Err(ScoresFetchError::Unusable(e)) if e.contains("exceeds")));
+
+		// At the cap exactly, it is taken.
+		let url = serve_scores("200 OK", vec![7u8; 1024], false);
+		let fetched = fetch_external_scores(&url, Duration::from_secs(10), 1024).await;
+		assert_eq!(fetched.unwrap().len(), 1024);
+	}
+
+	#[tokio::test]
+	async fn scores_fetch_tells_failed_downloads_from_unusable_answers() {
+		let timeout = Duration::from_secs(10);
+		// Nothing listens: worth another try soon.
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/scores", listener.local_addr().unwrap());
+		drop(listener);
+		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
+		assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))));
+
+		// So is a server error.
+		let url = serve_scores("503 Service Unavailable", b"busy".to_vec(), false);
+		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
+		assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))));
+
+		// A missing file would be missing again a minute later.
+		let url = serve_scores("404 Not Found", b"not found".to_vec(), false);
+		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
+		assert!(matches!(fetched, Err(ScoresFetchError::Unusable(_))));
+	}
+
+	async fn sync_from(url: &str) -> ScoresSync {
+		let logger = Logger::new_log_facade();
+		let network_graph =
+			Arc::new(Graph::new(bitcoin::Network::Regtest, Arc::new(Logger::new_log_facade())));
+		let local_scorer = ProbabilisticScorer::new(
+			ProbabilisticScoringDecayParameters::default(),
+			network_graph,
+			Arc::new(Logger::new_log_facade()),
+		);
+		let scorer = Mutex::new(CombinedScorer::new(local_scorer));
+		let node_metrics = RwLock::new(NodeMetrics::default());
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let synced = sync_external_scores(
+			&logger,
+			&scorer,
+			&node_metrics,
+			store,
+			url,
+			Duration::from_secs(10),
+			MAX_BODY,
+		)
+		.await;
+		let merged = node_metrics.read().unwrap().latest_pathfinding_scores_sync_timestamp;
+		assert_eq!(merged.is_some(), synced == ScoresSync::Synced);
+		synced
+	}
+
+	#[tokio::test]
+	async fn only_failed_downloads_are_retried_on_the_backoff() {
+		// A length-prefixed TLV stream whose record 0 is an empty map of channel liquidities.
+		let url = serve_scores("200 OK", vec![4u8, 0, 2, 0, 0], false);
+		assert_eq!(sync_from(&url).await, ScoresSync::Synced);
+
+		// An error page served with 200, or scores in a format this version cannot read: the
+		// next try waits the regular interval.
+		let url = serve_scores("200 OK", b"<html>maintenance</html>".to_vec(), false);
+		assert_eq!(sync_from(&url).await, ScoresSync::Unusable);
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/scores", listener.local_addr().unwrap());
+		drop(listener);
+		assert_eq!(sync_from(&url).await, ScoresSync::Unreachable);
 	}
 }
