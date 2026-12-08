@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::Write;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bdk_chain::indexer::keychain_txout::ChangeSet as BdkIndexerChangeSet;
@@ -19,7 +19,7 @@ use bdk_chain::ConfirmationBlockTime;
 use bdk_wallet::ChangeSet as BdkWalletChangeSet;
 use bip39::Mnemonic;
 use bitcoin::bip32::{ChildNumber, Xpriv};
-use bitcoin::secp256k1::Secp256k1;
+use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::Network;
 use lightning::io::Cursor;
 use lightning::ln::msgs::DecodeError;
@@ -51,9 +51,19 @@ use crate::{Error, NodeMetrics, PaymentDetails};
 pub(crate) const LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_KEY: &str =
 	"external_pathfinding_scores_cache";
 
-/// An empty file in the storage directory, written once the key above is gone from the store.
-pub(crate) const LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER: &str =
-	"external_pathfinding_scores_cache_removed";
+/// The name, up to the node id that follows it, of an empty file in the storage directory that is
+/// written once the key above is gone from that node's store.
+pub(crate) const LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER_PREFIX: &str =
+	"external_pathfinding_scores_cache_removed_";
+
+fn legacy_external_pathfinding_scores_cache_removed_marker(
+	storage_dir_path: &str, node_id: &PublicKey,
+) -> PathBuf {
+	Path::new(storage_dir_path).join(format!(
+		"{}{}",
+		LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER_PREFIX, node_id
+	))
+}
 
 /// Generates a random [BIP 39] mnemonic with the specified word count.
 ///
@@ -189,14 +199,16 @@ where
 /// nothing reads anymore. Best effort: a failure is only logged, and the next start tries again.
 ///
 /// Once the key is gone, a marker file in `storage_dir_path` keeps later starts from asking a
-/// remote store again. The marker holds no data: without it the removal is simply repeated.
+/// remote store again. It is named after `node_id`, since a store belongs to a node: another
+/// wallet using the same directory still gets its own removal. The marker holds no data: without
+/// it the removal is simply repeated.
 pub(crate) async fn remove_legacy_external_pathfinding_scores_cache<L: Deref>(
-	kv_store: Arc<DynStore>, storage_dir_path: &str, logger: L,
+	kv_store: Arc<DynStore>, storage_dir_path: &str, node_id: &PublicKey, logger: L,
 ) where
 	L::Target: LdkLogger,
 {
 	let marker_path =
-		Path::new(storage_dir_path).join(LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER);
+		legacy_external_pathfinding_scores_cache_removed_marker(storage_dir_path, node_id);
 	if marker_path.exists() {
 		return;
 	}
@@ -658,7 +670,8 @@ mod tests {
 		let logger = Arc::new(Logger::new_log_facade());
 		let dir = random_storage_path();
 		let dir = dir.to_str().unwrap();
-		let marker = Path::new(dir).join(LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER);
+		let node_id = test_node_id(2);
+		let marker = legacy_external_pathfinding_scores_cache_removed_marker(dir, &node_id);
 		let (primary, secondary) =
 			(SCORER_PERSISTENCE_PRIMARY_NAMESPACE, SCORER_PERSISTENCE_SECONDARY_NAMESPACE);
 		let scorer_key = lightning::util::persist::SCORER_PERSISTENCE_KEY;
@@ -670,6 +683,7 @@ mod tests {
 			remove_legacy_external_pathfinding_scores_cache(
 				Arc::clone(&store),
 				dir,
+				&node_id,
 				Arc::clone(&logger),
 			)
 		};
@@ -697,7 +711,29 @@ mod tests {
 		let read = KVStore::read(&*store, primary, secondary, legacy_key).await;
 		assert_eq!(read.unwrap_err().kind(), lightning::io::ErrorKind::NotFound);
 		assert!(marker.exists());
+
+		// Another wallet in the same directory has a store of its own, and gets its own removal.
+		let other_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let other_node_id = test_node_id(3);
+		KVStore::write(&*other_store, primary, secondary, legacy_key, vec![4; 8]).await.unwrap();
+		remove_legacy_external_pathfinding_scores_cache(
+			Arc::clone(&other_store),
+			dir,
+			&other_node_id,
+			Arc::clone(&logger),
+		)
+		.await;
+		let read = KVStore::read(&*other_store, primary, secondary, legacy_key).await;
+		assert_eq!(read.unwrap_err().kind(), lightning::io::ErrorKind::NotFound);
+		assert!(
+			legacy_external_pathfinding_scores_cache_removed_marker(dir, &other_node_id).exists()
+		);
 		fs::remove_dir_all(dir).unwrap();
+	}
+
+	fn test_node_id(byte: u8) -> PublicKey {
+		let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
+		PublicKey::from_secret_key(&Secp256k1::new(), &secret_key)
 	}
 
 	#[tokio::test]
@@ -706,9 +742,10 @@ mod tests {
 		let logger = Arc::new(Logger::new_log_facade());
 		let dir = random_storage_path();
 		let dir = dir.to_str().unwrap();
-		let marker = Path::new(dir).join(LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER);
+		let node_id = test_node_id(2);
+		let marker = legacy_external_pathfinding_scores_cache_removed_marker(dir, &node_id);
 
-		remove_legacy_external_pathfinding_scores_cache(store, dir, logger).await;
+		remove_legacy_external_pathfinding_scores_cache(store, dir, &node_id, logger).await;
 		assert!(!marker.exists());
 	}
 

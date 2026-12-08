@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError, Weak};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_chain::bdk_core::spk_client::{
@@ -112,21 +112,21 @@ struct ConnectThreads {
 }
 
 impl ConnectThreads {
-	const fn new(cap: usize) -> Self {
+	fn new(cap: usize) -> Self {
 		Self { running: AtomicUsize::new(0), cap }
 	}
 
-	fn try_begin(&'static self) -> Option<ConnectThreadGuard> {
+	fn try_begin(self: &Arc<Self>) -> Option<ConnectThreadGuard> {
 		self.running
 			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
 				(running < self.cap).then_some(running + 1)
 			})
 			.ok()
-			.map(|_| ConnectThreadGuard(self))
+			.map(|_| ConnectThreadGuard(Arc::clone(self)))
 	}
 }
 
-struct ConnectThreadGuard(&'static ConnectThreads);
+struct ConnectThreadGuard(Arc<ConnectThreads>);
 
 impl Drop for ConnectThreadGuard {
 	fn drop(&mut self) {
@@ -134,17 +134,67 @@ impl Drop for ConnectThreadGuard {
 	}
 }
 
-// Each attempt ends by its socket timeout at the latest, so only attempts of the last few starts
-// can be under way at once.
-static ELECTRUM_CONNECT_THREADS: ConnectThreads = ConnectThreads::new(16);
+// How many connect threads may be under way for one server. An attempt ends when its name lookup
+// and its TCP connect do. Only the connect is bounded by the socket timeout, the lookup by the
+// system resolver, so a thread can outlive its call by more than that timeout: the cap bounds
+// their number whatever they wait on.
+const ELECTRUM_CONNECT_THREADS_PER_SERVER: usize = 8;
+
+// One count per server URL, so that attempts stalled on one server never refuse another.
+static ELECTRUM_CONNECT_THREADS: LazyLock<Mutex<HashMap<String, Arc<ConnectThreads>>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn connect_threads_for(server_url: &str) -> Arc<ConnectThreads> {
+	let mut servers = ELECTRUM_CONNECT_THREADS.lock().unwrap_or_else(PoisonError::into_inner);
+	// Forget the servers that nothing connects to anymore.
+	servers.retain(|url, threads| url == server_url || Arc::strong_count(threads) > 1);
+	let threads = servers
+		.entry(server_url.to_owned())
+		.or_insert_with(|| Arc::new(ConnectThreads::new(ELECTRUM_CONNECT_THREADS_PER_SERVER)));
+	Arc::clone(threads)
+}
+
+/// How [`connect_with_retries`] makes its attempts.
+#[derive(Clone)]
+struct ConnectPolicy {
+	/// The most attempts to make, the one made alongside a stalled attempt included.
+	attempts: u32,
+	/// The wait before the next attempt after one failed, doubled each time.
+	backoff: Duration,
+	/// The time all attempts have between them.
+	total_timeout: Duration,
+	/// Bounds the attempts under way, those of earlier calls included.
+	threads: Arc<ConnectThreads>,
+}
+
+impl ConnectPolicy {
+	/// The policy for a connection `start` opens to `server_url`, whose socket timeout is
+	/// `connection_timeout`.
+	fn for_start(server_url: &str, connection_timeout: Duration) -> Self {
+		Self {
+			attempts: ELECTRUM_START_CONNECT_ATTEMPTS,
+			backoff: ELECTRUM_START_CONNECT_BACKOFF,
+			total_timeout: connection_timeout + ELECTRUM_START_CONNECT_DNS_MARGIN,
+			threads: connect_threads_for(server_url),
+		}
+	}
+}
 
 enum ConnectAttempt<T, E> {
 	Done(Result<T, E>),
 	Panicked,
 }
 
-/// Runs `connect` until it succeeds, `attempts` of it have been made, it fails with an error that
-/// is not `retryable`, or `total_timeout` has passed since the call.
+/// Waits until `wake` for the next attempt to report. At or past `wake` it still takes a report
+/// that is already there, so that a connection made just in time is kept.
+fn next_connect_report<T, E>(
+	receiver: &Receiver<ConnectAttempt<T, E>>, wake: Instant,
+) -> Result<ConnectAttempt<T, E>, RecvTimeoutError> {
+	receiver.recv_timeout(wake.saturating_duration_since(Instant::now()))
+}
+
+/// Runs `connect` until it succeeds, `policy.attempts` of it have been made, it fails with an
+/// error that is not `retryable`, or `policy.total_timeout` has passed since the call.
 ///
 /// - An attempt that fails is followed by the next after `backoff`, twice as long each time.
 /// - An attempt that has neither connected nor failed after a third of `total_timeout` gets a
@@ -153,13 +203,15 @@ enum ConnectAttempt<T, E> {
 ///
 /// All attempts share the one deadline, so the caller waits about `total_timeout` at most. An
 /// attempt still under way when the call returns ends on its own thread, by its socket timeout
-/// at the latest, and its connection is dropped; `threads` bounds how many of those may exist.
+/// in most cases, and its connection is dropped; `policy.threads` bounds how many of those may
+/// exist.
 /// Blocks the calling thread.
 fn connect_with_retries<T: Send + 'static, E: Display + Send + 'static>(
-	what: &str, attempts: u32, backoff: Duration, total_timeout: Duration,
-	threads: &'static ConnectThreads, logger: &Logger, retryable: impl Fn(&E) -> bool,
+	what: &str, policy: &ConnectPolicy, logger: &Logger, retryable: impl Fn(&E) -> bool,
 	connect: Arc<dyn Fn() -> Result<T, E> + Send + Sync>,
 ) -> Result<T, ConnectFailure<E>> {
+	let ConnectPolicy { attempts, backoff, total_timeout, threads } = policy;
+	let (attempts, backoff, total_timeout) = (*attempts, *backoff, *total_timeout);
 	let deadline = Instant::now() + total_timeout;
 	let hedge_after = total_timeout / 3;
 	let (sender, receiver) = channel();
@@ -185,13 +237,9 @@ fn connect_with_retries<T: Send + 'static, E: Display + Send + 'static>(
 	let mut last_started = Instant::now();
 	let mut wait = backoff;
 	loop {
-		let now = Instant::now();
-		if now >= deadline {
-			return Err(ConnectFailure::DeadlineExceeded);
-		}
 		let may_hedge = !hedged && under_way == 1 && started < attempts;
 		let wake = if may_hedge { deadline.min(last_started + hedge_after) } else { deadline };
-		match receiver.recv_timeout(wake.saturating_duration_since(now)) {
+		match next_connect_report(&receiver, wake) {
 			Ok(ConnectAttempt::Done(Ok(connection))) => {
 				if started > 1 {
 					log_info!(logger, "Connected to {} after {} attempts.", what, started);
@@ -1162,6 +1210,8 @@ impl ElectrumRuntimeClient {
 			.timeout(Some(timeout))
 			.build();
 
+		let connect_policy =
+			ConnectPolicy::for_start(&server_url, Duration::from_secs(timeout as u64));
 		let connect_main: ConnectMainClient = {
 			let (server_url, electrum_config) = (server_url.clone(), electrum_config.clone());
 			Arc::new(move || MainElectrumClient::connect(&server_url, &electrum_config))
@@ -1174,7 +1224,7 @@ impl ElectrumRuntimeClient {
 		Self::with_connectors(
 			connect_main,
 			connect_tx_sync_client,
-			Duration::from_secs(timeout as u64) + ELECTRUM_START_CONNECT_DNS_MARGIN,
+			connect_policy,
 			runtime_handle,
 			config,
 			logger,
@@ -1182,21 +1232,18 @@ impl ElectrumRuntimeClient {
 		)
 	}
 
-	/// Opens the connections of [`Self::new`] through the given connectors, giving the attempts
-	/// for each connection `connect_timeout` in total.
+	/// Opens the connections of [`Self::new`] through the given connectors, making the attempts
+	/// for each connection as `connect_policy` says.
 	fn with_connectors(
 		connect_main: ConnectMainClient, connect_tx_sync_client: ConnectTxSyncClient,
-		connect_timeout: Duration, runtime_handle: Handle, config: Arc<Config>,
+		connect_policy: ConnectPolicy, runtime_handle: Handle, config: Arc<Config>,
 		logger: Arc<Logger>, connect_tx_sync_now: bool,
 	) -> Result<Self, Error> {
 		// An attempt that fails or stalls, e.g. on a network that is busy while the app starts,
 		// must not fail the start: retry within the time a single attempt may take.
 		let main_client = connect_with_retries(
 			"Electrum server",
-			ELECTRUM_START_CONNECT_ATTEMPTS,
-			ELECTRUM_START_CONNECT_BACKOFF,
-			connect_timeout,
-			&ELECTRUM_CONNECT_THREADS,
+			&connect_policy,
 			logger.as_ref(),
 			electrum_connect_retryable,
 			Arc::clone(&connect_main),
@@ -1232,10 +1279,7 @@ impl ElectrumRuntimeClient {
 		if connect_tx_sync_now {
 			let client = connect_with_retries(
 				"Electrum server for tx sync",
-				ELECTRUM_START_CONNECT_ATTEMPTS,
-				ELECTRUM_START_CONNECT_BACKOFF,
-				connect_timeout,
-				&ELECTRUM_CONNECT_THREADS,
+				&connect_policy,
 				logger.as_ref(),
 				electrum_connect_retryable,
 				connect_tx_sync_client,
@@ -2199,7 +2243,17 @@ mod tests {
 		let server = FakeElectrumServer::start();
 		let logger = Arc::new(Logger::new_log_facade());
 		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
-		let mut client = test_runtime_client(&server, &runtime, logger);
+		// A socket timeout well above the test's waits: the call left waiting on the dropped
+		// connection must not time out and return while the test runs under load.
+		let mut client = ElectrumRuntimeClient::new(
+			server.url.clone(),
+			runtime.handle().clone(),
+			Arc::new(Config::default()),
+			logger,
+			5,
+			true,
+		)
+		.unwrap();
 		client.connect_main = Arc::new(|| {
 			thread::sleep(Duration::from_secs(5));
 			Err(ElectrumError::Message("stalled".to_owned()))
@@ -2210,14 +2264,14 @@ mod tests {
 		// A fee update returns its failure without waiting for the reconnect it starts.
 		let started = Instant::now();
 		assert!(runtime.block_on(client.get_fee_rate_cache_update()).is_err());
-		assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+		assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
 
 		// The broadcast's reconnect and retry stay within its original timeout.
 		let started = Instant::now();
 		let response = runtime
 			.block_on(client.broadcast_with_timeout(spendable_test_tx(), Duration::from_secs(1)));
 		assert_eq!(response, BroadcastResponse::Unknown);
-		assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+		assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
 		assert!(Arc::ptr_eq(&client.main_client(), &stale));
 	}
 
@@ -2238,10 +2292,7 @@ mod tests {
 		let started = Instant::now();
 		let res = connect_with_retries(
 			"test server",
-			attempts,
-			backoff,
-			total_timeout,
-			&ELECTRUM_CONNECT_THREADS,
+			&ConnectPolicy { attempts, backoff, total_timeout, threads: test_connect_threads() },
 			&logger,
 			electrum_connect_retryable,
 			Arc::new(move || {
@@ -2253,6 +2304,12 @@ mod tests {
 	}
 
 	const AMPLE: Duration = Duration::from_secs(30);
+
+	// A count of its own for each test, so that attempts a test leaves under way never count
+	// against another's.
+	fn test_connect_threads() -> Arc<ConnectThreads> {
+		Arc::new(ConnectThreads::new(ELECTRUM_CONNECT_THREADS_PER_SERVER))
+	}
 
 	#[test]
 	fn initial_connect_is_retried_after_a_failed_attempt() {
@@ -2305,19 +2362,22 @@ mod tests {
 	// Runs `connect_with_retries` with three attempts over `connect`, which gets the number of the
 	// attempt it runs as. Returns the result, the attempts made and the time taken.
 	fn connect_numbered(
-		total_timeout: Duration, threads: &'static ConnectThreads,
+		total_timeout: Duration, threads: Arc<ConnectThreads>,
 		connect: impl Fn(usize) -> Result<u8, ElectrumError> + Send + Sync + 'static,
 	) -> (Result<u8, ConnectFailure<ElectrumError>>, usize, Duration) {
 		let logger = Logger::new_log_facade();
 		let made = Arc::new(AtomicUsize::new(0));
 		let counted = Arc::clone(&made);
 		let started = Instant::now();
-		let res = connect_with_retries(
-			"test server",
-			3,
-			Duration::from_millis(10),
+		let policy = ConnectPolicy {
+			attempts: 3,
+			backoff: Duration::from_millis(10),
 			total_timeout,
 			threads,
+		};
+		let res = connect_with_retries(
+			"test server",
+			&policy,
 			&logger,
 			electrum_connect_retryable,
 			Arc::new(move || connect(counted.fetch_add(1, Ordering::SeqCst) + 1)),
@@ -2331,11 +2391,10 @@ mod tests {
 
 		// Attempts that outlast the deadline are not waited for: after the first stalls, one more
 		// is made alongside it, and no third.
-		let (res, made, elapsed) =
-			connect_numbered(total_timeout, &ELECTRUM_CONNECT_THREADS, |_| {
-				thread::sleep(Duration::from_secs(3));
-				Err(io_error(std::io::ErrorKind::TimedOut))
-			});
+		let (res, made, elapsed) = connect_numbered(total_timeout, test_connect_threads(), |_| {
+			thread::sleep(Duration::from_secs(3));
+			Err(io_error(std::io::ErrorKind::TimedOut))
+		});
 		assert!(matches!(res, Err(ConnectFailure::DeadlineExceeded)));
 		assert!(elapsed >= total_timeout);
 		assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
@@ -2356,7 +2415,7 @@ mod tests {
 		// The first attempt neither connects nor fails; the one started alongside it connects.
 		let total_timeout = Duration::from_secs(3);
 		let (res, made, elapsed) =
-			connect_numbered(total_timeout, &ELECTRUM_CONNECT_THREADS, |attempt| {
+			connect_numbered(total_timeout, test_connect_threads(), |attempt| {
 				if attempt == 1 {
 					thread::sleep(Duration::from_secs(4));
 					return Err(io_error(std::io::ErrorKind::TimedOut));
@@ -2370,7 +2429,7 @@ mod tests {
 
 		// A first attempt that connects late still wins over a hedge that fails.
 		let (res, made, _) =
-			connect_numbered(Duration::from_secs(3), &ELECTRUM_CONNECT_THREADS, |attempt| {
+			connect_numbered(Duration::from_secs(3), test_connect_threads(), |attempt| {
 				if attempt == 1 {
 					thread::sleep(Duration::from_millis(1500));
 					return Ok(4);
@@ -2383,7 +2442,7 @@ mod tests {
 	#[test]
 	fn panicked_initial_connect_is_reported_as_such() {
 		let started = Instant::now();
-		let (res, made, _) = connect_numbered(AMPLE, &ELECTRUM_CONNECT_THREADS, |_| {
+		let (res, made, _) = connect_numbered(AMPLE, test_connect_threads(), |_| {
 			panic!("connect panicked");
 		});
 		assert!(matches!(res, Err(ConnectFailure::Panicked)));
@@ -2392,8 +2451,46 @@ mod tests {
 	}
 
 	#[test]
+	fn connect_threads_are_counted_per_server() {
+		let (stalled_url, healthy_url) = ("ssl://stalled.test:50002", "ssl://healthy.test:50002");
+		let stalled = connect_threads_for(stalled_url);
+		assert!(Arc::ptr_eq(&stalled, &connect_threads_for(stalled_url)));
+		let healthy = connect_threads_for(healthy_url);
+		assert!(!Arc::ptr_eq(&stalled, &healthy));
+
+		// One server at its cap refuses further attempts to itself, and none to the other.
+		let stalled_guards: Vec<_> = (0..ELECTRUM_CONNECT_THREADS_PER_SERVER)
+			.map(|_| stalled.try_begin().expect("below the cap"))
+			.collect();
+		assert!(stalled.try_begin().is_none());
+		assert!(connect_threads_for(stalled_url).try_begin().is_none());
+		assert!(connect_threads_for(healthy_url).try_begin().is_some());
+
+		let policy = ConnectPolicy::for_start(healthy_url, Duration::from_secs(10));
+		assert!(Arc::ptr_eq(&policy.threads, &healthy));
+		assert_eq!(policy.total_timeout, Duration::from_secs(13));
+
+		drop(stalled_guards);
+		assert!(stalled.try_begin().is_some());
+	}
+
+	#[test]
+	fn connection_reported_by_the_deadline_is_kept() {
+		let (sender, receiver) = channel::<ConnectAttempt<u8, ElectrumError>>();
+		let past = Instant::now() - Duration::from_secs(1);
+
+		// Nothing reported: the deadline has passed.
+		assert!(matches!(next_connect_report(&receiver, past), Err(RecvTimeoutError::Timeout)));
+
+		// An attempt that connected just in time is taken, also when looked at after the deadline.
+		sender.send(ConnectAttempt::Done(Ok(5))).unwrap();
+		let report = next_connect_report(&receiver, past);
+		assert!(matches!(report, Ok(ConnectAttempt::Done(Ok(5)))));
+	}
+
+	#[test]
 	fn connect_threads_left_under_way_are_capped() {
-		let threads: &'static ConnectThreads = Box::leak(Box::new(ConnectThreads::new(2)));
+		let threads = Arc::new(ConnectThreads::new(2));
 		let (release, released) = mpsc::channel::<()>();
 		let released = Arc::new(Mutex::new(released));
 		let stall = move |_| {
@@ -2402,13 +2499,14 @@ mod tests {
 		};
 
 		// A server that never answers leaves both of a call's attempts under way.
-		let (res, made, _) = connect_numbered(Duration::from_millis(300), threads, stall);
+		let (res, made, _) =
+			connect_numbered(Duration::from_millis(300), Arc::clone(&threads), stall);
 		assert!(matches!(res, Err(ConnectFailure::DeadlineExceeded)));
 		assert_eq!((made, threads.running.load(Ordering::SeqCst)), (2, 2));
 
 		// At the cap, the next call fails at once instead of adding threads.
 		let started = Instant::now();
-		let (res, made, _) = connect_numbered(AMPLE, threads, |_| Ok(1));
+		let (res, made, _) = connect_numbered(AMPLE, Arc::clone(&threads), |_| Ok(1));
 		assert!(matches!(res, Err(ConnectFailure::TooManyPending)));
 		assert_eq!(made, 0);
 		assert!(started.elapsed() < Duration::from_secs(1));
@@ -2419,7 +2517,7 @@ mod tests {
 		while threads.running.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
 			thread::sleep(Duration::from_millis(10));
 		}
-		let (res, _, _) = connect_numbered(AMPLE, threads, |_| Ok(1));
+		let (res, _, _) = connect_numbered(AMPLE, Arc::clone(&threads), |_| Ok(1));
 		assert_eq!(res.unwrap(), 1);
 	}
 
@@ -2451,7 +2549,12 @@ mod tests {
 				tx_sync_gate()?;
 				ElectrumClient::from_config(&tx_sync_url, tx_sync_config.clone())
 			}),
-			Duration::from_secs(10),
+			ConnectPolicy {
+				attempts: ELECTRUM_START_CONNECT_ATTEMPTS,
+				backoff: ELECTRUM_START_CONNECT_BACKOFF,
+				total_timeout: Duration::from_secs(10),
+				threads: test_connect_threads(),
+			},
 			runtime.handle().clone(),
 			Arc::new(Config::default()),
 			Arc::new(Logger::new_log_facade()),

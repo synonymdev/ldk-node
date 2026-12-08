@@ -579,10 +579,12 @@ impl Node {
 		let legacy_cache_store = Arc::clone(&self.kv_store);
 		let legacy_cache_logger = Arc::clone(&self.logger);
 		let legacy_cache_dir = self.config.storage_dir_path.clone();
+		let legacy_cache_node_id = self.node_id();
 		self.runtime.spawn_cancellable_background_task(async move {
 			remove_legacy_external_pathfinding_scores_cache(
 				legacy_cache_store,
 				&legacy_cache_dir,
+				&legacy_cache_node_id,
 				legacy_cache_logger,
 			)
 			.await;

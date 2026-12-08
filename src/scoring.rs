@@ -104,7 +104,8 @@ fn next_scores_sync_delay(failed_syncs: usize) -> Duration {
 enum ScoresSync {
 	/// The scores were downloaded and merged.
 	Synced,
-	/// The download did not come through: no connection, a server error or a timeout.
+	/// The download did not come through: no connection, a timeout, or a server that is failing
+	/// or asks to be tried later.
 	Unreachable,
 	/// The server answered with something that is not usable scores.
 	Unusable,
@@ -127,7 +128,11 @@ async fn fetch_external_scores(
 		let mut response =
 			reqwest::get(url).await.map_err(|e| ScoresFetchError::Unreachable(e.to_string()))?;
 		let status = response.status();
-		if status.is_server_error() {
+		// The server is failing or asking to be tried later: 5xx, request timeout, rate limit.
+		let try_later = status.is_server_error()
+			|| status == reqwest::StatusCode::REQUEST_TIMEOUT
+			|| status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+		if try_later {
 			return Err(ScoresFetchError::Unreachable(format!("server answered {}", status)));
 		}
 		if !status.is_success() {
@@ -297,10 +302,12 @@ mod tests {
 		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
 		assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))));
 
-		// So is a server error.
-		let url = serve_scores("503 Service Unavailable", b"busy".to_vec(), false);
-		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
-		assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))));
+		// So are a server error, a request timeout and a rate limit.
+		for status in ["503 Service Unavailable", "408 Request Timeout", "429 Too Many Requests"] {
+			let url = serve_scores(status, b"busy".to_vec(), false);
+			let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
+			assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))), "{}", status);
+		}
 
 		// A missing file would be missing again a minute later.
 		let url = serve_scores("404 Not Found", b"not found".to_vec(), false);
