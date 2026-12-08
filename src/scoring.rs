@@ -128,10 +128,9 @@ async fn fetch_external_scores(
 		let mut response =
 			reqwest::get(url).await.map_err(|e| ScoresFetchError::Unreachable(e.to_string()))?;
 		let status = response.status();
-		// The server is failing or asking to be tried later: 5xx, request timeout, rate limit.
-		let try_later = status.is_server_error()
-			|| status == reqwest::StatusCode::REQUEST_TIMEOUT
-			|| status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+		// The server is failing or timed the request out: 5xx, request timeout. A rate limit (429)
+		// is not retried early; it waits the regular interval like any other refusal.
+		let try_later = status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT;
 		if try_later {
 			return Err(ScoresFetchError::Unreachable(format!("server answered {}", status)));
 		}
@@ -302,17 +301,19 @@ mod tests {
 		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
 		assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))));
 
-		// So are a server error, a request timeout and a rate limit.
-		for status in ["503 Service Unavailable", "408 Request Timeout", "429 Too Many Requests"] {
+		// So are a server error and a request timeout.
+		for status in ["503 Service Unavailable", "408 Request Timeout"] {
 			let url = serve_scores(status, b"busy".to_vec(), false);
 			let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
 			assert!(matches!(fetched, Err(ScoresFetchError::Unreachable(_))), "{}", status);
 		}
 
-		// A missing file would be missing again a minute later.
-		let url = serve_scores("404 Not Found", b"not found".to_vec(), false);
-		let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
-		assert!(matches!(fetched, Err(ScoresFetchError::Unusable(_))));
+		// A missing file would be missing again a minute later, and a rate limit is not hammered.
+		for status in ["404 Not Found", "429 Too Many Requests"] {
+			let url = serve_scores(status, b"no".to_vec(), false);
+			let fetched = fetch_external_scores(&url, timeout, MAX_BODY).await;
+			assert!(matches!(fetched, Err(ScoresFetchError::Unusable(_))), "{}", status);
+		}
 	}
 
 	async fn sync_from(url: &str) -> ScoresSync {

@@ -138,7 +138,7 @@ impl Drop for ConnectThreadGuard {
 // and its TCP connect do. Only the connect is bounded by the socket timeout, the lookup by the
 // system resolver, so a thread can outlive its call by more than that timeout: the cap bounds
 // their number whatever they wait on.
-const ELECTRUM_CONNECT_THREADS_PER_SERVER: usize = 8;
+const ELECTRUM_CONNECT_THREADS_PER_SERVER: usize = 16;
 
 // One count per server URL, so that attempts stalled on one server never refuse another.
 static ELECTRUM_CONNECT_THREADS: LazyLock<Mutex<HashMap<String, Arc<ConnectThreads>>>> =
@@ -2266,7 +2266,7 @@ mod tests {
 		assert!(runtime.block_on(client.get_fee_rate_cache_update()).is_err());
 		assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
 
-		// The broadcast's reconnect and retry stay within its original timeout.
+		// The broadcast does not wait out the stalled reconnect.
 		let started = Instant::now();
 		let response = runtime
 			.block_on(client.broadcast_with_timeout(spendable_test_tx(), Duration::from_secs(1)));
