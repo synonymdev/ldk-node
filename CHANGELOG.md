@@ -1,7 +1,8 @@
-# 0.7.0-rc.92 (Synonym Fork)
+# 0.7.0-rc.93 (Synonym Fork)
 
 ## Bug Fixes
 
+- Bump `lightning` and `lightning-liquidity` to 0.2.9, `lightning-types` to 0.3.9 and `lightning-invoice` to 0.34.9.
 - Bump `serde_json` to 1.0.157.
 - An on-chain send from a monitored address type whose change went to the primary is now reported as a send, not as receiving its change, when the primary syncs first, such as after a restore.
 - An on-chain send that a sync reads as its own change, because the wallet it spent from is not loaded, now keeps its amount and fee instead of showing the change amount with no fee.
