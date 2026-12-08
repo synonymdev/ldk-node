@@ -28,8 +28,7 @@ use lightning::routing::scoring::ChannelLiquidities;
 use lightning::util::persist::{
 	KVStore, KVStoreSync, KVSTORE_NAMESPACE_KEY_ALPHABET, KVSTORE_NAMESPACE_KEY_MAX_LEN,
 	NETWORK_GRAPH_PERSISTENCE_KEY, NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
-	NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE, SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
-	SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+	NETWORK_GRAPH_PERSISTENCE_SECONDARY_NAMESPACE,
 };
 use lightning::util::ser::{Readable, ReadableArgs, Writeable};
 use lightning_types::string::PrintableString;
@@ -47,7 +46,13 @@ use crate::types::{DynStore, WordCount};
 use crate::wallet::ser::{ChangeSetDeserWrapper, ChangeSetSerWrapper};
 use crate::{Error, NodeMetrics, PaymentDetails};
 
-pub const EXTERNAL_PATHFINDING_SCORES_CACHE_KEY: &str = "external_pathfinding_scores_cache";
+/// The file in the node's storage directory that caches the external pathfinding scores.
+///
+/// The scores are routing hints anyone can download again, so they are kept out of the node's
+/// `KVStore`, which may be remote. Earlier versions stored them there under the scorer namespace
+/// and the key `external_pathfinding_scores_cache`; that copy is neither read nor updated.
+pub(crate) const EXTERNAL_PATHFINDING_SCORES_LOCAL_CACHE_FILENAME: &str =
+	"external_pathfinding_scores_cache";
 
 /// Generates a random [BIP 39] mnemonic with the specified word count.
 ///
@@ -179,32 +184,46 @@ where
 	})
 }
 
-/// Persist external pathfinding scores to the cache.
-pub(crate) async fn write_external_pathfinding_scores_to_cache<L: Deref>(
-	kv_store: Arc<DynStore>, data: &ChannelLiquidities, logger: L,
-) -> Result<(), Error>
+/// Reads the external pathfinding scores cached in `storage_dir_path`.
+///
+/// Returns `None` if there is no usable cache: the scores are refetched from their source, so a
+/// missing or unreadable file never fails the caller.
+pub(crate) fn read_external_pathfinding_scores_from_local_cache<L: Deref>(
+	storage_dir_path: &str, logger: L,
+) -> Option<ChannelLiquidities>
 where
 	L::Target: LdkLogger,
 {
-	KVStore::write(
-		&*kv_store,
-		SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
-		SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
-		EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
-		data.encode(),
-	)
-	.await
-	.map_err(|e| {
-		log_error!(
-			logger,
-			"Writing data to key {}/{}/{} failed due to: {}",
-			NODE_METRICS_PRIMARY_NAMESPACE,
-			NODE_METRICS_SECONDARY_NAMESPACE,
-			EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
-			e
-		);
-		Error::PersistenceFailed
-	})
+	let cache_path =
+		Path::new(storage_dir_path).join(EXTERNAL_PATHFINDING_SCORES_LOCAL_CACHE_FILENAME);
+	let data = match fs::read(&cache_path) {
+		Ok(data) => data,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+		Err(e) => {
+			log_error!(logger, "Failed to read the local external scores cache: {}", e);
+			return None;
+		},
+	};
+	match ChannelLiquidities::read(&mut Cursor::new(data)) {
+		Ok(scores) => Some(scores),
+		Err(e) => {
+			log_error!(logger, "Ignoring an invalid local external scores cache: {}", e);
+			None
+		},
+	}
+}
+
+/// Caches serialized external pathfinding scores ([`ChannelLiquidities`]) in `storage_dir_path`,
+/// replacing an earlier cache in one step so a reader never sees a partly written file.
+pub(crate) fn write_external_pathfinding_scores_to_local_cache(
+	storage_dir_path: &str, encoded_scores: &[u8],
+) -> Result<(), std::io::Error> {
+	fs::create_dir_all(storage_dir_path)?;
+	let cache_path =
+		Path::new(storage_dir_path).join(EXTERNAL_PATHFINDING_SCORES_LOCAL_CACHE_FILENAME);
+	let tmp_path = cache_path.with_extension("tmp");
+	fs::write(&tmp_path, encoded_scores)?;
+	fs::rename(&tmp_path, &cache_path)
 }
 
 /// Read previously persisted payments information from the store (async version).
@@ -632,6 +651,58 @@ mod tests {
 	use lightning::sign::KeysManager as LdkKeysManager;
 
 	use super::*;
+	use crate::io::test_utils::random_storage_path;
+
+	fn empty_scores() -> ChannelLiquidities {
+		// A length-prefixed TLV stream whose record 0 is a map: an entry count, then the entries.
+		ChannelLiquidities::read(&mut Cursor::new(vec![4u8, 0, 2, 0, 0])).unwrap()
+	}
+
+	#[test]
+	fn external_scores_cache_round_trips_through_the_storage_dir() {
+		let dir = random_storage_path();
+		let dir = dir.to_str().unwrap();
+		let logger = Arc::new(Logger::new_log_facade());
+
+		// Nothing cached yet, also when the directory does not exist.
+		assert!(
+			read_external_pathfinding_scores_from_local_cache(dir, Arc::clone(&logger)).is_none()
+		);
+
+		let scores = empty_scores();
+		write_external_pathfinding_scores_to_local_cache(dir, &scores.encode()).unwrap();
+		let cache_path = Path::new(dir).join(EXTERNAL_PATHFINDING_SCORES_LOCAL_CACHE_FILENAME);
+		assert_eq!(fs::read(&cache_path).unwrap(), scores.encode());
+		assert!(!cache_path.with_extension("tmp").exists());
+
+		let read = read_external_pathfinding_scores_from_local_cache(dir, Arc::clone(&logger));
+		assert_eq!(read.unwrap().encode(), scores.encode());
+
+		// A second write replaces the first.
+		write_external_pathfinding_scores_to_local_cache(dir, &scores.encode()).unwrap();
+		assert_eq!(fs::read(&cache_path).unwrap(), scores.encode());
+		fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn invalid_external_scores_cache_reads_as_missing() {
+		let dir = random_storage_path();
+		let dir = dir.to_str().unwrap();
+		let logger = Arc::new(Logger::new_log_facade());
+		fs::create_dir_all(dir).unwrap();
+		let cache_path = Path::new(dir).join(EXTERNAL_PATHFINDING_SCORES_LOCAL_CACHE_FILENAME);
+
+		// Truncated: an entry count announcing entries that are not there.
+		fs::write(&cache_path, [4u8, 0, 2, 0, 3]).unwrap();
+		assert!(
+			read_external_pathfinding_scores_from_local_cache(dir, Arc::clone(&logger)).is_none()
+		);
+
+		// The next sync overwrites it.
+		write_external_pathfinding_scores_to_local_cache(dir, &empty_scores().encode()).unwrap();
+		assert!(read_external_pathfinding_scores_from_local_cache(dir, logger).is_some());
+		fs::remove_dir_all(dir).unwrap();
+	}
 
 	#[test]
 	fn mnemonic_to_entropy_to_mnemonic() {

@@ -91,6 +91,7 @@ mod gossip;
 pub mod graph;
 mod hex_utils;
 pub mod io;
+mod lightning_activity;
 pub mod liquidity;
 pub mod logger;
 mod message_handler;
@@ -153,6 +154,7 @@ use lightning::ln::msgs::SocketAddress;
 use lightning::ln::types::ChannelId;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
+use lightning_activity::{is_lightning_idle, LightningActivity};
 use lightning_background_processor::process_events_async;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -231,6 +233,9 @@ pub struct Node {
 	runtime_sync_intervals: Arc<RwLock<RuntimeSyncIntervals>>,
 	/// Shared RGS timestamp used by LocalGraphStore to persist the timestamp alongside the graph.
 	local_rgs_timestamp: Arc<AtomicU32>,
+	/// Whether the node has had a channel, a channel monitor or a tracked sweeper output since it
+	/// was started. Routing-only background syncs wait for it.
+	lightning_activity: Arc<LightningActivity>,
 	// Keep the runtime owner last so all runtime-dependent node fields are dropped first.
 	runtime: Runtime,
 }
@@ -337,6 +342,12 @@ impl Node {
 	/// After this returns, the [`Node`] instance can be controlled via the provided API methods in
 	/// a thread-safe manner.
 	///
+	/// If this fails before the node is running, everything it had started is stopped again and
+	/// `start` may be called again, unless the error says otherwise below.
+	///
+	/// A node without channels, channel monitors and outputs left to sweep only starts Rapid Gossip
+	/// Sync and the external pathfinding scores sync once it gets its first channel.
+	///
 	/// In bindings builds, a panic anywhere in the library stops every running node. A node built
 	/// before the panic then returns [`Error::PersistenceFailed`] here: build a new [`Node`].
 	///
@@ -392,16 +403,63 @@ impl Node {
 	}
 
 	fn start_services(&self) -> Result<(), Error> {
+		let res = self.try_start_services();
+		// A failed background processor still needs `stop`, which cleans up. Any other failure
+		// happened before the processor was spawned and leaves the node stopped, so that `start`
+		// can be called again.
+		if res.is_err() && !self.background_processor_failed.load(Ordering::Acquire) {
+			self.stop_services_of_failed_start();
+		}
+		res
+	}
+
+	/// Stops what a failed `start` had started before the background processor was spawned.
+	fn stop_services_of_failed_start(&self) {
+		log_info!(self.logger, "Startup failed, stopping the services it had started.");
+		// Whatever this start's panic guard or processor still reports belongs to a past start.
+		self.background_processor_generation.fetch_add(1, Ordering::AcqRel);
+		self.runtime.close_task_admission();
+		self.chain_source.begin_shutdown();
+		if self.stop_sender.send(()).is_err() {
+			log_trace!(self.logger, "No background task was waiting for the shutdown signal.");
+		}
+		self.runtime.abort_cancellable_background_tasks();
+		self.runtime.wait_on_background_tasks();
+		self.chain_source.stop();
+	}
+
+	/// Whether the node has nothing Lightning to route for or to watch, see
+	/// [`is_lightning_idle`].
+	fn lightning_is_idle(&self) -> bool {
+		is_lightning_idle(
+			self.channel_manager.list_channels().len(),
+			self.chain_monitor.list_monitors().len(),
+			self.output_sweeper.tracked_spendable_outputs().len(),
+		)
+	}
+
+	fn try_start_services(&self) -> Result<(), Error> {
 		let background_processor_generation =
 			self.background_processor_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 		// Before anything else, so that a panic during startup is caught too.
 		#[cfg(feature = "uniffi")]
 		self.spawn_panic_guard(background_processor_generation);
 
+		// Without a channel, a channel monitor or an output to sweep there is nothing to route
+		// for, so the syncs that only serve routing wait for the first channel.
+		let lightning_idle = self.lightning_is_idle();
+		self.lightning_activity.reset(!lightning_idle);
+		if lightning_idle {
+			log_info!(
+				self.logger,
+				"No channels, channel monitors or tracked outputs: deferring gossip and pathfinding scores syncs until the first channel.",
+			);
+		}
+
 		// Start up any runtime-dependant chain sources (e.g. Electrum)
 		// Electrum needs execution access without owning the runtime lifecycle.
 		let runtime_handle = self.runtime.handle().clone();
-		self.chain_source.start(runtime_handle).map_err(|e| {
+		self.chain_source.start(runtime_handle, lightning_idle).map_err(|e| {
 			log_error!(self.logger, "Failed to start chain syncing: {}", e);
 			e
 		})?;
@@ -425,7 +483,18 @@ impl Node {
 			let gossip_peer_store = Arc::clone(&self.peer_store);
 			let gossip_peer_recovery_exclusions = Arc::clone(&self.rgs_peer_recovery_exclusions);
 			let mut stop_gossip_sync = self.stop_sender.subscribe();
+			let mut lightning_active = self.lightning_activity.subscribe();
 			self.runtime.spawn_cancellable_background_task(async move {
+				tokio::select! {
+					_ = stop_gossip_sync.changed() => {
+						log_debug!(
+							gossip_sync_logger,
+							"Stopping background syncing RGS gossip data.",
+						);
+						return;
+					}
+					_ = lightning_active.wait_until_active() => {}
+				}
 				let mut interval = tokio::time::interval(RGS_SYNC_INTERVAL);
 				loop {
 					tokio::select! {
@@ -487,9 +556,11 @@ impl Node {
 				Arc::clone(&self.scorer),
 				Arc::clone(&self.node_metrics),
 				Arc::clone(&self.kv_store),
+				self.config.storage_dir_path.clone(),
 				Arc::clone(&self.logger),
 				self.runtime.control(),
 				self.stop_sender.subscribe(),
+				self.lightning_activity.subscribe(),
 			);
 		}
 
@@ -729,6 +800,7 @@ impl Node {
 			self.runtime.control(),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
+			Arc::clone(&self.lightning_activity),
 		));
 
 		// Setup background processing
@@ -1499,6 +1571,13 @@ impl Node {
 					"Initiated channel creation with peer {}. ",
 					peer_info.node_id
 				);
+				// The channel is about to exist: start the syncs a node without channels deferred.
+				if self.lightning_activity.activate() {
+					log_info!(
+						self.logger,
+						"First channel: starting the deferred gossip and pathfinding scores syncs."
+					);
+				}
 				self.runtime.block_on(
 					self.rgs_peer_recovery_exclusions
 						.add_peer_and_clear_exclusion(self.peer_store.as_ref(), peer_info),
@@ -2593,10 +2672,13 @@ pub(crate) fn total_anchor_channels_reserve_sats(
 #[cfg(test)]
 mod tests {
 	use std::future::Future;
+	use std::io::{BufRead, BufReader, Write};
+	use std::net::TcpListener;
 	use std::pin::Pin;
 	use std::str::FromStr;
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::Arc;
+	use std::thread;
 	use std::time::Duration;
 
 	use bitcoin::Network;
@@ -2606,7 +2688,7 @@ mod tests {
 	use super::*;
 	use crate::builder::NodeBuilder;
 	use crate::config::Config;
-	use crate::io::test_utils::InMemoryStore;
+	use crate::io::test_utils::{random_storage_path, InMemoryStore};
 
 	struct FailNextWriteStore {
 		inner: InMemoryStore,
@@ -2743,6 +2825,82 @@ mod tests {
 		assert!(node.status().is_running);
 		assert!(!node.background_processor_failed.load(Ordering::Acquire));
 		*node.is_running.write().unwrap() = false;
+	}
+
+	// Answers fee estimates with a rate and every other Electrum call with an empty result.
+	fn serve_electrum_stub(listener: TcpListener) {
+		thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(stream) = stream else { return };
+				thread::spawn(move || {
+					let mut writer = stream.try_clone().unwrap();
+					let mut reader = BufReader::new(stream);
+					let mut line = String::new();
+					while reader.read_line(&mut line).unwrap_or(0) > 0 {
+						let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+						line.clear();
+						let result = match request["method"].as_str() {
+							Some("blockchain.estimatefee") => serde_json::json!(0.00001),
+							_ => serde_json::Value::Null,
+						};
+						let response = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+						if writeln!(writer, "{}", response).is_err() {
+							return;
+						}
+					}
+				});
+			}
+		});
+	}
+
+	#[test]
+	fn start_succeeds_after_failed_starts_and_defers_routing_syncs_without_channels() {
+		// Nothing listens on the Electrum port yet, and the node's listening port is taken.
+		let electrum_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let electrum_addr = electrum_listener.local_addr().unwrap();
+		drop(electrum_listener);
+		let taken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let listening_address =
+			SocketAddress::from_str(&taken_listener.local_addr().unwrap().to_string()).unwrap();
+
+		let storage_dir = random_storage_path();
+		let config = Config {
+			network: Network::Regtest,
+			storage_dir_path: storage_dir.to_str().unwrap().to_owned(),
+			listening_addresses: Some(vec![listening_address]),
+			..Config::default()
+		};
+		let mut builder = NodeBuilder::from_config(config);
+		builder.set_chain_source_electrum(format!("tcp://{}", electrum_addr), None);
+		builder.set_entropy_seed_bytes([42u8; 64]);
+		builder.set_log_facade_logger();
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let node = builder.build_with_store(store).unwrap();
+		assert!(node.lightning_is_idle());
+
+		// The Electrum server cannot be reached: nothing was started.
+		assert!(matches!(node.start(), Err(Error::ConnectionFailed)));
+		assert!(!node.status().is_running);
+		assert!(matches!(node.stop(), Err(Error::NotRunning)));
+
+		// It can now, but the listening port is taken: this start fails after it connected the
+		// chain source and spawned its sync task, which are stopped again.
+		serve_electrum_stub(TcpListener::bind(electrum_addr).unwrap());
+		assert!(matches!(node.start(), Err(Error::InvalidSocketAddress)));
+		assert!(!node.status().is_running);
+		assert!(matches!(node.stop(), Err(Error::NotRunning)));
+
+		// With the port free, the same node starts.
+		drop(taken_listener);
+		node.start().unwrap();
+		assert!(node.status().is_running);
+
+		// No channel, channel monitor or tracked output: the routing syncs wait for a channel.
+		assert!(!node.lightning_activity.is_active());
+		assert!(node.lightning_activity.activate());
+
+		node.stop().unwrap();
+		let _ = std::fs::remove_dir_all(storage_dir);
 	}
 
 	#[test]

@@ -2,6 +2,10 @@
 
 ## Bug Fixes
 
+- Cut the network work of starting a node without channels: the external pathfinding scores are cached in the node's storage directory instead of the `KVStore`, so building no longer reads them from VSS and the scores sync no longer uploads them (several MB on mainnet); a copy stored by an earlier version stays where it is, unread. A node with no channel, no channel monitor and no output left to sweep also defers Rapid Gossip Sync and the scores sync until its first channel, and opens the Electrum connection of its Lightning sync on that sync's first run instead of in `start`. Nodes with channels, channel monitors or tracked outputs start as before.
+- `start` retries its Electrum connections up to three times, each attempt within the configured connection timeout, instead of failing with `ConnectionFailed` on the first timeout.
+- A `start` that fails now stops what it had started, so `start` can be called again on the same `Node`.
+- Fixed an Electrum-backed node that is stopped and started again no longer watching the outputs LDK registered before the stop, its channels' funding outputs included: every start now watches all of them.
 - An on-chain send from a monitored address type whose change went to the primary is now reported as a send, not as receiving its change, when the primary syncs first, such as after a restore.
 - An on-chain send that a sync reads as its own change, because the wallet it spent from is not loaded, now keeps its amount and fee instead of showing the change amount with no fee.
 - Fixed an additional wallets' sync pass hanging for up to its full deadline, and `sync_wallets` waiting with it, after a primary address type change: additional wallets now sync one after another on their Electrum connection, each within its own deadline.

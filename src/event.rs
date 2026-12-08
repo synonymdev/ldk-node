@@ -40,6 +40,7 @@ use crate::io::{
 	EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
 	EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
 };
+use crate::lightning_activity::LightningActivity;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
@@ -1130,6 +1131,18 @@ impl Future for EventFuture {
 	}
 }
 
+/// Whether `event` reports a channel being opened: by us (`FundingGenerationReady`), by a peer
+/// (`OpenChannelRequest`), or either one progressing (`ChannelPending`, `ChannelReady`).
+fn is_channel_opening_event(event: &LdkEvent) -> bool {
+	matches!(
+		event,
+		LdkEvent::FundingGenerationReady { .. }
+			| LdkEvent::OpenChannelRequest { .. }
+			| LdkEvent::ChannelPending { .. }
+			| LdkEvent::ChannelReady { .. }
+	)
+}
+
 pub(crate) struct EventHandler<L: Deref + Clone + Sync + Send + 'static>
 where
 	L::Target: LdkLogger,
@@ -1150,6 +1163,7 @@ where
 	static_invoice_store: Option<StaticInvoiceStore>,
 	onion_messenger: Arc<OnionMessenger>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
+	lightning_activity: Arc<LightningActivity>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -1165,7 +1179,7 @@ where
 		payment_store: Arc<PaymentStore>, peer_store: Arc<PeerStore<L>>,
 		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
 		om_mailbox: Option<Arc<OnionMessageMailbox>>, runtime: Arc<RuntimeControl>, logger: L,
-		config: Arc<Config>,
+		config: Arc<Config>, lightning_activity: Arc<LightningActivity>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -1184,6 +1198,18 @@ where
 			static_invoice_store,
 			onion_messenger,
 			om_mailbox,
+			lightning_activity,
+		}
+	}
+
+	/// Starts the background syncs a node without channels deferred, on the first event that
+	/// reports a channel being opened in either direction.
+	fn note_channel_activity(&self, event: &LdkEvent) {
+		if is_channel_opening_event(event) && self.lightning_activity.activate() {
+			log_info!(
+				self.logger,
+				"First channel activity: starting the deferred gossip and pathfinding scores syncs."
+			);
 		}
 	}
 
@@ -1205,6 +1231,7 @@ where
 	}
 
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
+		self.note_channel_activity(&event);
 		match event {
 			LdkEvent::FundingGenerationReady {
 				temporary_channel_id,
@@ -2535,6 +2562,43 @@ mod tests {
 
 	use super::*;
 	use crate::io::test_utils::InMemoryStore;
+
+	#[test]
+	fn channel_opening_events_count_as_channel_activity() {
+		let counterparty_node_id = PublicKey::from_slice(&[2u8; 33]).unwrap();
+		let funding_txo = OutPoint::null();
+		let channel_type = lightning_types::features::ChannelTypeFeatures::only_static_remote_key();
+		let pending = LdkEvent::ChannelPending {
+			channel_id: ChannelId([1u8; 32]),
+			user_channel_id: 1,
+			former_temporary_channel_id: None,
+			counterparty_node_id,
+			funding_txo,
+			channel_type: Some(channel_type.clone()),
+			funding_redeem_script: None,
+		};
+		let ready = LdkEvent::ChannelReady {
+			channel_id: ChannelId([1u8; 32]),
+			user_channel_id: 1,
+			counterparty_node_id,
+			funding_txo: Some(funding_txo),
+			channel_type,
+		};
+		let funding_generation_ready = LdkEvent::FundingGenerationReady {
+			temporary_channel_id: ChannelId([1u8; 32]),
+			counterparty_node_id,
+			channel_value_satoshis: 100_000,
+			output_script: bitcoin::ScriptBuf::new(),
+			user_channel_id: 1,
+		};
+		assert!(is_channel_opening_event(&pending));
+		assert!(is_channel_opening_event(&ready));
+		assert!(is_channel_opening_event(&funding_generation_ready));
+
+		let unrelated =
+			LdkEvent::ConnectionNeeded { node_id: counterparty_node_id, addresses: Vec::new() };
+		assert!(!is_channel_opening_event(&unrelated));
+	}
 
 	#[tokio::test]
 	async fn event_queue_persistence() {

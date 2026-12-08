@@ -5,9 +5,10 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_chain::bdk_core::spk_client::{
@@ -50,6 +51,60 @@ use crate::types::{ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::NodeMetrics;
 
 const ELECTRUM_CLIENT_NUM_RETRIES: u8 = 3;
+
+// How often `start` tries to open a connection before it fails. Each attempt is bounded by the
+// configured connection timeout, so a start waits at most this many timeouts plus the backoffs
+// for each connection it opens.
+const ELECTRUM_START_CONNECT_ATTEMPTS: u32 = 3;
+
+// The wait before the second attempt; each later one waits twice as long as the one before.
+const ELECTRUM_START_CONNECT_BACKOFF: Duration = Duration::from_millis(500);
+
+// Whether another attempt may fix a failed connect: the network or the server failed, rather than
+// the URL or the TLS setup being wrong.
+fn electrum_connect_retryable(error: &ElectrumError) -> bool {
+	match error {
+		ElectrumError::IOError(_) | ElectrumError::SharedIOError(_) => true,
+		ElectrumError::AllAttemptsErrored(errors) => errors.iter().any(electrum_connect_retryable),
+		_ => false,
+	}
+}
+
+/// Runs `connect` until it succeeds, `attempts` of it have failed or it fails with an error that
+/// is not `retryable`. Waits `backoff` before the second attempt and twice as long before each
+/// later one, logging every retry. Blocks the calling thread.
+fn connect_with_retries<T, E: Display>(
+	what: &str, attempts: u32, backoff: Duration, logger: &Logger, retryable: impl Fn(&E) -> bool,
+	mut connect: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+	let mut wait = backoff;
+	let mut attempt = 1;
+	loop {
+		match connect() {
+			Ok(connection) => {
+				if attempt > 1 {
+					log_info!(logger, "Connected to {} on attempt {}.", what, attempt);
+				}
+				return Ok(connection);
+			},
+			Err(e) if attempt < attempts && retryable(&e) => {
+				log_warn!(
+					logger,
+					"Attempt {} of {} to connect to {} failed: {}. Retrying in {}ms.",
+					attempt,
+					attempts,
+					what,
+					e,
+					wait.as_millis()
+				);
+				std::thread::sleep(wait);
+				wait = wait.saturating_mul(2);
+				attempt += 1;
+			},
+			Err(e) => return Err(e),
+		}
+	}
+}
 
 fn classify_electrum_broadcast(
 	expected: Txid, result: Result<Txid, electrum_client::Error>,
@@ -291,13 +346,17 @@ impl ElectrumChainSource {
 		}
 	}
 
-	pub(super) fn start(&self, runtime_handle: Handle) -> Result<(), Error> {
+	/// Connects to the server. With `lightning_idle`, which says the node has no channel, channel
+	/// monitor or tracked sweeper output, the connection of the Lightning sync is left to that
+	/// sync's first run instead of being opened here.
+	pub(super) fn start(&self, runtime_handle: Handle, lightning_idle: bool) -> Result<(), Error> {
 		self.electrum_runtime_status.write().unwrap().start(
 			self.server_url.clone(),
 			runtime_handle,
 			Arc::clone(&self.config),
 			Arc::clone(&self.logger),
 			self.sync_config.connection_timeout_secs,
+			!lightning_idle,
 		)
 	}
 
@@ -737,82 +796,151 @@ impl Filter for ElectrumChainSource {
 	}
 }
 
-enum ElectrumRuntimeStatus {
-	Started(Arc<ElectrumRuntimeClient>),
-	Stopped {
-		pending_registered_txs: Vec<(Txid, ScriptBuf)>,
-		pending_registered_outputs: Vec<WatchedOutput>,
-	},
+struct ElectrumRuntimeStatus {
+	client: Option<Arc<ElectrumRuntimeClient>>,
+	// Everything LDK registered through `Filter` since the node was built. LDK registers what a
+	// channel needs watched once, so every start hands all of it to that start's tx-sync client:
+	// a client that only knew what was registered since its own start would stop watching the
+	// channels of a node that is stopped and started again, or whose first start failed.
+	registered_txs: HashSet<(Txid, ScriptBuf)>,
+	registered_outputs: HashSet<WatchedOutput>,
 }
 
 impl ElectrumRuntimeStatus {
 	fn new() -> Self {
-		let pending_registered_txs = Vec::new();
-		let pending_registered_outputs = Vec::new();
-		Self::Stopped { pending_registered_txs, pending_registered_outputs }
+		Self { client: None, registered_txs: HashSet::new(), registered_outputs: HashSet::new() }
 	}
 
 	pub(super) fn start(
 		&mut self, server_url: String, runtime_handle: Handle, config: Arc<Config>,
-		logger: Arc<Logger>, connection_timeout_secs: u64,
+		logger: Arc<Logger>, connection_timeout_secs: u64, connect_tx_sync_now: bool,
 	) -> Result<(), Error> {
-		match self {
-			Self::Stopped { pending_registered_txs, pending_registered_outputs } => {
-				let client = Arc::new(ElectrumRuntimeClient::new(
-					server_url.clone(),
-					runtime_handle,
-					config,
-					logger,
-					connection_timeout_secs,
-				)?);
-
-				// Apply any pending `Filter` entries
-				for (txid, script_pubkey) in pending_registered_txs.drain(..) {
-					client.register_tx(&txid, &script_pubkey);
-				}
-
-				for output in pending_registered_outputs.drain(..) {
-					client.register_output(output)
-				}
-
-				*self = Self::Started(client);
-			},
-			Self::Started(_) => {
-				debug_assert!(false, "We shouldn't call start if we're already started")
-			},
+		if self.client.is_some() {
+			debug_assert!(false, "We shouldn't call start if we're already started");
+			return Ok(());
 		}
+		let client = Arc::new(ElectrumRuntimeClient::new(
+			server_url,
+			runtime_handle,
+			config,
+			logger,
+			connection_timeout_secs,
+			connect_tx_sync_now,
+		)?);
+
+		// Apply all `Filter` entries
+		for (txid, script_pubkey) in &self.registered_txs {
+			client.register_tx(txid, script_pubkey);
+		}
+
+		for output in &self.registered_outputs {
+			client.register_output(output.clone())
+		}
+
+		self.client = Some(client);
 		Ok(())
 	}
 
 	pub(super) fn stop(&mut self) -> Option<Arc<ElectrumRuntimeClient>> {
-		match core::mem::replace(self, Self::new()) {
-			Self::Started(client) => Some(client),
-			Self::Stopped { .. } => None,
-		}
+		self.client.take()
 	}
 
 	fn client(&self) -> Option<Arc<ElectrumRuntimeClient>> {
-		match self {
-			Self::Started(client) => Some(Arc::clone(&client)),
-			Self::Stopped { .. } => None,
-		}
+		self.client.as_ref().map(Arc::clone)
 	}
 
 	fn register_tx(&mut self, txid: &Txid, script_pubkey: &Script) {
-		match self {
-			Self::Started(client) => client.register_tx(txid, script_pubkey),
-			Self::Stopped { pending_registered_txs, .. } => {
-				pending_registered_txs.push((*txid, script_pubkey.to_owned()))
+		if let Some(client) = &self.client {
+			client.register_tx(txid, script_pubkey);
+		}
+		self.registered_txs.insert((*txid, script_pubkey.to_owned()));
+	}
+
+	fn register_output(&mut self, output: lightning::chain::WatchedOutput) {
+		if let Some(client) = &self.client {
+			client.register_output(output.clone());
+		}
+		self.registered_outputs.insert(output);
+	}
+}
+
+type TxSyncClient = ElectrumSyncClient<Arc<Logger>>;
+
+enum TxSyncState<C> {
+	// What LDK registered so far, handed to the client once it is connected.
+	Unconnected { registered_txs: Vec<(Txid, ScriptBuf)>, registered_outputs: Vec<WatchedOutput> },
+	Connected(Arc<C>),
+}
+
+/// The client syncing LDK's `Confirm` implementations, which needs a connection of its own.
+///
+/// A node with channels, channel monitors or tracked sweeper outputs connects it in `start`. A
+/// node without any leaves that to its first Lightning sync, so that `start` neither waits for
+/// this connection nor fails with it. `Filter` registrations made in between are kept and handed
+/// over, so the client never misses one.
+struct LazyTxSync<C: Filter> {
+	state: Mutex<TxSyncState<C>>,
+	// Held while connecting, so that concurrent callers open one connection between them.
+	connecting: Mutex<()>,
+	connect: Box<dyn Fn() -> Result<C, Error> + Send + Sync>,
+}
+
+impl<C: Filter> LazyTxSync<C> {
+	fn new(connect: Box<dyn Fn() -> Result<C, Error> + Send + Sync>) -> Self {
+		let state =
+			TxSyncState::Unconnected { registered_txs: Vec::new(), registered_outputs: Vec::new() };
+		Self { state: Mutex::new(state), connecting: Mutex::new(()), connect }
+	}
+
+	fn connected(&self) -> Option<Arc<C>> {
+		match &*self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+			TxSyncState::Connected(client) => Some(Arc::clone(client)),
+			TxSyncState::Unconnected { .. } => None,
+		}
+	}
+
+	/// Makes `client` the connected client, unless there already is one, after handing it every
+	/// registration made so far. Registrations wait on the same lock, so none is lost in between.
+	fn install(&self, client: C) -> Arc<C> {
+		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		match &mut *state {
+			TxSyncState::Connected(current) => Arc::clone(current),
+			TxSyncState::Unconnected { registered_txs, registered_outputs } => {
+				for (txid, script_pubkey) in registered_txs.drain(..) {
+					client.register_tx(&txid, &script_pubkey);
+				}
+				for output in registered_outputs.drain(..) {
+					client.register_output(output);
+				}
+				let client = Arc::new(client);
+				*state = TxSyncState::Connected(Arc::clone(&client));
+				client
 			},
 		}
 	}
 
-	fn register_output(&mut self, output: lightning::chain::WatchedOutput) {
-		match self {
-			Self::Started(client) => client.register_output(output),
-			Self::Stopped { pending_registered_outputs, .. } => {
-				pending_registered_outputs.push(output)
+	/// Returns the connected client, connecting it first if needed. Blocks while connecting.
+	fn get_or_connect(&self) -> Result<Arc<C>, Error> {
+		let _connecting = self.connecting.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(client) = self.connected() {
+			return Ok(client);
+		}
+		Ok(self.install((self.connect)()?))
+	}
+
+	fn register_tx(&self, txid: &Txid, script_pubkey: &Script) {
+		match &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+			TxSyncState::Connected(client) => client.register_tx(txid, script_pubkey),
+			TxSyncState::Unconnected { registered_txs, .. } => {
+				registered_txs.push((*txid, script_pubkey.to_owned()))
 			},
+		}
+	}
+
+	fn register_output(&self, output: WatchedOutput) {
+		match &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+			TxSyncState::Connected(client) => client.register_output(output),
+			TxSyncState::Unconnected { registered_outputs, .. } => registered_outputs.push(output),
 		}
 	}
 }
@@ -844,7 +972,7 @@ struct ElectrumRuntimeClient {
 	// Opened on the first sync of additional wallets, so nodes without them keep two connections.
 	additional_client: tokio::sync::OnceCell<ElectrumConnection>,
 	connect_main: Arc<dyn Fn() -> Result<MainElectrumClient, ElectrumError> + Send + Sync>,
-	tx_sync: Arc<ElectrumSyncClient<Arc<Logger>>>,
+	tx_sync: Arc<LazyTxSync<TxSyncClient>>,
 	runtime_handle: Handle,
 	config: Arc<Config>,
 	logger: Arc<Logger>,
@@ -854,7 +982,7 @@ struct ElectrumRuntimeClient {
 impl ElectrumRuntimeClient {
 	fn new(
 		server_url: String, runtime_handle: Handle, config: Arc<Config>, logger: Arc<Logger>,
-		connection_timeout_secs: u64,
+		connection_timeout_secs: u64, connect_tx_sync_now: bool,
 	) -> Result<Self, Error> {
 		// Every socket operation needs a finite bound so a cancelled blocking job eventually
 		// completes and cannot hold owned-runtime shutdown open indefinitely.
@@ -865,29 +993,66 @@ impl ElectrumRuntimeClient {
 			.timeout(Some(timeout))
 			.build();
 
-		let main_client =
-			MainElectrumClient::connect(&server_url, &electrum_config).map_err(|e| {
-				log_error!(logger, "Failed to connect to Electrum server: {}", e);
-				Error::ConnectionFailed
-			})?;
+		// A first attempt that times out, e.g. on a network that is busy while the app starts,
+		// must not fail the start: retry a few times, each attempt within the timeout above.
+		let main_client = connect_with_retries(
+			"Electrum server",
+			ELECTRUM_START_CONNECT_ATTEMPTS,
+			ELECTRUM_START_CONNECT_BACKOFF,
+			logger.as_ref(),
+			electrum_connect_retryable,
+			|| MainElectrumClient::connect(&server_url, &electrum_config),
+		)
+		.map_err(|e| {
+			log_error!(logger, "Failed to connect to Electrum server: {}", e);
+			Error::ConnectionFailed
+		})?;
 
 		// The LDK tx-sync client needs its own TCP connection, configured with the same
 		// timeout so that its blocking reads are bounded and Tokio's blocking thread pool
 		// is not exhausted by threads stuck on dead sockets.
-		let ldk_electrum_client = Arc::new(
-			ElectrumClient::from_config(&server_url, electrum_config.clone()).map_err(|e| {
+		let connect_tx_sync_client = {
+			let (server_url, electrum_config) = (server_url.clone(), electrum_config.clone());
+			move || ElectrumClient::from_config(&server_url, electrum_config.clone())
+		};
+		let new_tx_sync = {
+			let logger = Arc::clone(&logger);
+			move |client: ElectrumClient| {
+				ElectrumSyncClient::from_client(Arc::new(client), Arc::clone(&logger)).map_err(
+					|e| {
+						log_error!(logger, "Failed to initialize Electrum tx sync client: {}", e);
+						Error::ConnectionFailed
+					},
+				)
+			}
+		};
+		let connect_tx_sync_later = {
+			let (connect, new_tx_sync, logger) =
+				(connect_tx_sync_client.clone(), new_tx_sync.clone(), Arc::clone(&logger));
+			move || {
+				let client = connect().map_err(|e| {
+					log_error!(logger, "Failed to connect to Electrum server for tx sync: {}", e);
+					Error::ConnectionFailed
+				})?;
+				new_tx_sync(client)
+			}
+		};
+		let tx_sync = Arc::new(LazyTxSync::new(Box::new(connect_tx_sync_later)));
+		if connect_tx_sync_now {
+			let client = connect_with_retries(
+				"Electrum server for tx sync",
+				ELECTRUM_START_CONNECT_ATTEMPTS,
+				ELECTRUM_START_CONNECT_BACKOFF,
+				logger.as_ref(),
+				electrum_connect_retryable,
+				connect_tx_sync_client,
+			)
+			.map_err(|e| {
 				log_error!(logger, "Failed to connect to Electrum server for tx sync: {}", e);
 				Error::ConnectionFailed
-			})?,
-		);
-		let tx_sync = Arc::new(
-			ElectrumSyncClient::from_client(ldk_electrum_client, Arc::clone(&logger)).map_err(
-				|e| {
-					log_error!(logger, "Failed to initialize Electrum tx sync client: {}", e);
-					Error::ConnectionFailed
-				},
-			)?,
-		);
+			})?;
+			tx_sync.install(new_tx_sync(client)?);
+		}
 		let connect_main =
 			Arc::new(move || MainElectrumClient::connect(&server_url, &electrum_config));
 		Ok(Self {
@@ -1049,12 +1214,37 @@ impl ElectrumRuntimeClient {
 		}
 	}
 
+	/// Opens the tx-sync connection that `start` left to the first Lightning sync, within a
+	/// Lightning sync's deadline. A connect still under way at the deadline carries on in the
+	/// background, for the next sync to use.
+	async fn connect_tx_sync(&self) -> Result<Arc<TxSyncClient>, Error> {
+		let tx_sync = Arc::clone(&self.tx_sync);
+		let connect = self.runtime_handle.spawn_blocking(move || tx_sync.get_or_connect());
+		let deadline = Duration::from_secs(LDK_WALLET_SYNC_TIMEOUT_SECS);
+		match tokio::time::timeout(deadline, connect).await {
+			Ok(Ok(Ok(tx_sync))) => Ok(tx_sync),
+			// Logged where it failed.
+			Ok(Ok(Err(_))) => Err(Error::TxSyncFailed),
+			Ok(Err(e)) => {
+				log_error!(self.logger, "Connecting the Lightning wallet sync failed: {}", e);
+				Err(Error::TxSyncFailed)
+			},
+			Err(e) => {
+				log_error!(self.logger, "Connecting the Lightning wallet sync timed out: {}", e);
+				Err(Error::TxSyncTimeout)
+			},
+		}
+	}
+
 	async fn sync_confirmables(
 		&self, confirmables: Vec<Arc<dyn Confirm + Sync + Send>>,
 	) -> Result<(), Error> {
 		let now = Instant::now();
 
-		let tx_sync = Arc::clone(&self.tx_sync);
+		let tx_sync = match self.tx_sync.connected() {
+			Some(tx_sync) => tx_sync,
+			None => self.connect_tx_sync().await?,
+		};
 		let spawn_fut = self.runtime_handle.spawn_blocking(move || tx_sync.sync(confirmables));
 		let timeout_fut =
 			tokio::time::timeout(Duration::from_secs(LDK_WALLET_SYNC_TIMEOUT_SECS), spawn_fut);
@@ -1551,6 +1741,7 @@ mod tests {
 			Arc::new(Config::default()),
 			logger,
 			1,
+			true,
 		)
 		.unwrap();
 		let tx = Transaction {
@@ -1610,6 +1801,7 @@ mod tests {
 			Arc::new(Config::default()),
 			logger,
 			1,
+			true,
 		)
 		.unwrap();
 		let tx = Transaction {
@@ -1637,20 +1829,26 @@ mod tests {
 		hang_up: Arc<AtomicBool>,
 		received: mpsc::Receiver<String>,
 		broadcasts: Arc<AtomicUsize>,
+		connections: Arc<AtomicUsize>,
 	}
 
 	impl FakeElectrumServer {
 		fn start() -> Self {
-			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			Self::start_on(TcpListener::bind("127.0.0.1:0").unwrap())
+		}
+
+		fn start_on(listener: TcpListener) -> Self {
 			let url = format!("tcp://{}", listener.local_addr().unwrap());
 			let hang_up = Arc::new(AtomicBool::new(false));
 			let broadcasts = Arc::new(AtomicUsize::new(0));
+			let connections = Arc::new(AtomicUsize::new(0));
 			let (sender, received) = mpsc::channel();
-			let (server_hang_up, server_broadcasts) =
-				(Arc::clone(&hang_up), Arc::clone(&broadcasts));
+			let (server_hang_up, server_broadcasts, server_connections) =
+				(Arc::clone(&hang_up), Arc::clone(&broadcasts), Arc::clone(&connections));
 			thread::spawn(move || {
 				for stream in listener.incoming() {
 					let Ok(stream) = stream else { return };
+					server_connections.fetch_add(1, Ordering::SeqCst);
 					let (hang_up, broadcasts, sender) = (
 						Arc::clone(&server_hang_up),
 						Arc::clone(&server_broadcasts),
@@ -1659,7 +1857,7 @@ mod tests {
 					thread::spawn(move || Self::serve(stream, hang_up, sender, broadcasts));
 				}
 			});
-			Self { url, hang_up, received, broadcasts }
+			Self { url, hang_up, received, broadcasts, connections }
 		}
 
 		fn serve(
@@ -1752,6 +1950,7 @@ mod tests {
 			Arc::new(Config::default()),
 			logger,
 			2,
+			true,
 		)
 		.unwrap()
 	}
@@ -1824,6 +2023,389 @@ mod tests {
 		assert!(Arc::ptr_eq(&client.main_client(), &stale));
 	}
 
+	fn io_error(kind: std::io::ErrorKind) -> ElectrumError {
+		ElectrumError::IOError(std::io::Error::new(kind, "test"))
+	}
+
+	// Runs `connect_with_retries` over `outcomes`, one per attempt. Returns the result, the number
+	// of attempts made and the time taken.
+	fn retry_connect(
+		attempts: u32, backoff: Duration, outcomes: Vec<Result<u8, ElectrumError>>,
+	) -> (Result<u8, ElectrumError>, usize, Duration) {
+		let logger = Logger::new_log_facade();
+		let mut outcomes = outcomes.into_iter();
+		let mut made = 0;
+		let started = Instant::now();
+		let res = connect_with_retries(
+			"test server",
+			attempts,
+			backoff,
+			&logger,
+			electrum_connect_retryable,
+			|| {
+				made += 1;
+				outcomes.next().expect("no attempt past the scripted outcomes")
+			},
+		);
+		(res, made, started.elapsed())
+	}
+
+	#[test]
+	fn initial_connect_is_retried_after_a_timeout() {
+		let backoff = Duration::from_millis(20);
+		let timed_out = || Err(io_error(std::io::ErrorKind::TimedOut));
+
+		// The first attempt needs no retry and no wait.
+		let (res, made, _) = retry_connect(3, backoff, vec![Ok(1)]);
+		assert_eq!((res.unwrap(), made), (1, 1));
+
+		// Two timeouts, then a connection: waits the backoff, then twice the backoff.
+		let (res, made, elapsed) = retry_connect(3, backoff, vec![timed_out(), timed_out(), Ok(7)]);
+		assert_eq!((res.unwrap(), made), (7, 3));
+		assert!(elapsed >= backoff * 3, "waited only {:?}", elapsed);
+	}
+
+	#[test]
+	fn initial_connect_gives_up_after_its_attempts() {
+		let refused = || Err(io_error(std::io::ErrorKind::ConnectionRefused));
+		let outcomes = vec![refused(), refused(), refused(), Ok(1)];
+		let (res, made, _) = retry_connect(3, Duration::from_millis(1), outcomes);
+		assert!(matches!(res, Err(ElectrumError::IOError(_))));
+		assert_eq!(made, 3);
+
+		// A single attempt means no retry at all.
+		let (res, made, _) = retry_connect(1, Duration::from_millis(1), vec![refused(), Ok(1)]);
+		assert!(res.is_err());
+		assert_eq!(made, 1);
+	}
+
+	#[test]
+	fn initial_connect_is_not_retried_for_a_setup_error() {
+		let outcomes = vec![Err(ElectrumError::MissingDomain), Ok(1)];
+		let (res, made, _) = retry_connect(3, Duration::from_millis(1), outcomes);
+		assert!(matches!(res, Err(ElectrumError::MissingDomain)));
+		assert_eq!(made, 1);
+
+		assert!(electrum_connect_retryable(&io_error(std::io::ErrorKind::TimedOut)));
+		assert!(electrum_connect_retryable(&ElectrumError::AllAttemptsErrored(vec![
+			ElectrumError::MissingDomain,
+			io_error(std::io::ErrorKind::ConnectionRefused),
+		])));
+		assert!(!electrum_connect_retryable(&ElectrumError::AllAttemptsErrored(vec![
+			ElectrumError::MissingDomain
+		])));
+	}
+
+	#[test]
+	fn start_connects_to_a_server_that_only_answers_a_later_attempt() {
+		// Nothing listens on the port at first, so the first attempt is refused.
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		drop(listener);
+		let server = thread::spawn(move || {
+			thread::sleep(ELECTRUM_START_CONNECT_BACKOFF / 2);
+			FakeElectrumServer::start_on(TcpListener::bind(addr).unwrap())
+		});
+
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+		let client = ElectrumRuntimeClient::new(
+			format!("tcp://{}", addr),
+			runtime.handle().clone(),
+			Arc::new(Config::default()),
+			logger,
+			2,
+			true,
+		);
+		let server = server.join().unwrap();
+		assert!(client.is_ok());
+		assert!(client.unwrap().tx_sync.connected().is_some());
+		assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn start_fails_once_every_attempt_was_refused() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		drop(listener);
+
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+		let started = Instant::now();
+		let client = ElectrumRuntimeClient::new(
+			format!("tcp://{}", addr),
+			runtime.handle().clone(),
+			Arc::new(Config::default()),
+			logger,
+			2,
+			true,
+		);
+		assert!(matches!(client, Err(Error::ConnectionFailed)));
+		// Both backoffs were waited: one before the second attempt, twice that before the third.
+		assert!(started.elapsed() >= ELECTRUM_START_CONNECT_BACKOFF * 3);
+	}
+
+	fn lazy_runtime_client(
+		server: &FakeElectrumServer, runtime: &Runtime,
+	) -> ElectrumRuntimeClient {
+		ElectrumRuntimeClient::new(
+			server.url.clone(),
+			runtime.handle().clone(),
+			Arc::new(Config::default()),
+			Arc::new(Logger::new_log_facade()),
+			2,
+			false,
+		)
+		.unwrap()
+	}
+
+	// The server counts a connection when it accepts it, shortly after the client's connect returns.
+	fn wait_for_connections(server: &FakeElectrumServer, expected: usize) {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while server.connections.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(10));
+		}
+		thread::sleep(Duration::from_millis(50));
+		assert_eq!(server.connections.load(Ordering::SeqCst), expected);
+	}
+
+	#[test]
+	fn idle_start_leaves_the_tx_sync_connection_to_the_first_lightning_sync() {
+		let server = FakeElectrumServer::start();
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+
+		// A node with something to watch connects both in `start`, as before.
+		let eager = test_runtime_client(&server, &runtime, logger);
+		assert!(eager.tx_sync.connected().is_some());
+		wait_for_connections(&server, 2);
+		drop(eager);
+
+		let client = lazy_runtime_client(&server, &runtime);
+		assert!(client.tx_sync.connected().is_none());
+		wait_for_connections(&server, 3);
+
+		// The first Lightning sync connects, later ones reuse the connection.
+		let first = runtime.block_on(client.connect_tx_sync()).unwrap();
+		wait_for_connections(&server, 4);
+		let second = runtime.block_on(client.connect_tx_sync()).unwrap();
+		assert!(Arc::ptr_eq(&first, &second));
+		assert!(Arc::ptr_eq(&first, &client.tx_sync.connected().unwrap()));
+		wait_for_connections(&server, 4);
+	}
+
+	#[test]
+	fn failed_lazy_tx_sync_connect_fails_the_sync_and_is_retried_by_the_next() {
+		let server = FakeElectrumServer::start();
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+		let mut client = lazy_runtime_client(&server, &runtime);
+
+		// The server is unreachable when the first Lightning sync runs.
+		let refused: Box<dyn Fn() -> Result<TxSyncClient, Error> + Send + Sync> =
+			Box::new(|| Err(Error::ConnectionFailed));
+		let reachable =
+			std::mem::replace(&mut Arc::get_mut(&mut client.tx_sync).unwrap().connect, refused);
+		let sync = runtime.block_on(client.sync_confirmables(Vec::new()));
+		assert!(matches!(sync, Err(Error::TxSyncFailed)));
+		assert!(client.tx_sync.connected().is_none());
+
+		// Reachable again: the next sync connects.
+		Arc::get_mut(&mut client.tx_sync).unwrap().connect = reachable;
+		assert!(runtime.block_on(client.connect_tx_sync()).is_ok());
+		assert!(client.tx_sync.connected().is_some());
+	}
+
+	#[derive(Default)]
+	struct RecordingFilter {
+		txs: Mutex<Vec<(Txid, ScriptBuf)>>,
+		outputs: Mutex<Vec<WatchedOutput>>,
+	}
+
+	impl Filter for RecordingFilter {
+		fn register_tx(&self, txid: &Txid, script_pubkey: &Script) {
+			self.txs.lock().unwrap().push((*txid, script_pubkey.to_owned()));
+		}
+
+		fn register_output(&self, output: WatchedOutput) {
+			self.outputs.lock().unwrap().push(output);
+		}
+	}
+
+	fn watched_output(byte: u8) -> WatchedOutput {
+		WatchedOutput {
+			block_hash: None,
+			outpoint: lightning::chain::transaction::OutPoint {
+				txid: Txid::from_byte_array([byte; 32]),
+				index: 0,
+			},
+			script_pubkey: ScriptBuf::from_bytes(vec![byte]),
+		}
+	}
+
+	#[test]
+	fn lazy_tx_sync_hands_earlier_registrations_to_the_connected_client() {
+		let connects = Arc::new(AtomicUsize::new(0));
+		let counted = Arc::clone(&connects);
+		let tx_sync = LazyTxSync::new(Box::new(move || {
+			counted.fetch_add(1, Ordering::SeqCst);
+			Ok(RecordingFilter::default())
+		}));
+		let (txid_a, txid_b) = (Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32]));
+		let script = ScriptBuf::from_bytes(vec![0x51]);
+
+		// Registered before the connection exists: nothing connects, nothing is lost.
+		tx_sync.register_tx(&txid_a, &script);
+		tx_sync.register_output(watched_output(3));
+		assert!(tx_sync.connected().is_none());
+		assert_eq!(connects.load(Ordering::SeqCst), 0);
+
+		let client = tx_sync.get_or_connect().unwrap();
+		assert_eq!(*client.txs.lock().unwrap(), vec![(txid_a, script.clone())]);
+		assert!(*client.outputs.lock().unwrap() == vec![watched_output(3)]);
+
+		// Registered afterwards: goes straight to the client, which is connected only once.
+		tx_sync.register_tx(&txid_b, &script);
+		tx_sync.register_output(watched_output(4));
+		let again = tx_sync.get_or_connect().unwrap();
+		assert!(Arc::ptr_eq(&client, &again));
+		assert_eq!(connects.load(Ordering::SeqCst), 1);
+		assert_eq!(client.txs.lock().unwrap().len(), 2);
+		assert!(*client.outputs.lock().unwrap() == vec![watched_output(3), watched_output(4)]);
+	}
+
+	#[test]
+	fn lazy_tx_sync_keeps_registrations_when_a_connect_fails() {
+		let fail = Arc::new(AtomicBool::new(true));
+		let failing = Arc::clone(&fail);
+		let tx_sync = LazyTxSync::new(Box::new(move || {
+			if failing.load(Ordering::SeqCst) {
+				Err(Error::ConnectionFailed)
+			} else {
+				Ok(RecordingFilter::default())
+			}
+		}));
+		tx_sync.register_output(watched_output(5));
+
+		assert!(matches!(tx_sync.get_or_connect(), Err(Error::ConnectionFailed)));
+		assert!(tx_sync.connected().is_none());
+		tx_sync.register_output(watched_output(6));
+
+		fail.store(false, Ordering::SeqCst);
+		let client = tx_sync.get_or_connect().unwrap();
+		assert!(*client.outputs.lock().unwrap() == vec![watched_output(5), watched_output(6)]);
+	}
+
+	#[test]
+	fn concurrent_lazy_tx_sync_callers_open_one_connection() {
+		let connects = Arc::new(AtomicUsize::new(0));
+		let counted = Arc::clone(&connects);
+		let tx_sync = Arc::new(LazyTxSync::new(Box::new(move || {
+			counted.fetch_add(1, Ordering::SeqCst);
+			thread::sleep(Duration::from_millis(50));
+			Ok(RecordingFilter::default())
+		})));
+		let callers: Vec<_> = (0..4)
+			.map(|_| {
+				let tx_sync = Arc::clone(&tx_sync);
+				thread::spawn(move || tx_sync.get_or_connect().unwrap())
+			})
+			.collect();
+		let clients: Vec<_> = callers.into_iter().map(|caller| caller.join().unwrap()).collect();
+		assert!(clients.iter().all(|client| Arc::ptr_eq(client, &clients[0])));
+		assert_eq!(connects.load(Ordering::SeqCst), 1);
+	}
+
+	fn unconnected_registrations(
+		client: &ElectrumRuntimeClient,
+	) -> (HashSet<(Txid, ScriptBuf)>, HashSet<WatchedOutput>) {
+		match &*client.tx_sync.state.lock().unwrap() {
+			TxSyncState::Unconnected { registered_txs, registered_outputs } => (
+				registered_txs.iter().cloned().collect(),
+				registered_outputs.iter().cloned().collect(),
+			),
+			TxSyncState::Connected(_) => panic!("expected an unconnected tx-sync client"),
+		}
+	}
+
+	#[test]
+	fn every_start_hands_all_filter_registrations_to_its_client() {
+		let server = FakeElectrumServer::start();
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+		let start = |status: &mut ElectrumRuntimeStatus| {
+			status
+				.start(
+					server.url.clone(),
+					runtime.handle().clone(),
+					Arc::new(Config::default()),
+					Arc::clone(&logger),
+					2,
+					false,
+				)
+				.unwrap()
+		};
+		let script = ScriptBuf::from_bytes(vec![0x51]);
+		let (txid_a, txid_b) = (Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32]));
+		let mut status = ElectrumRuntimeStatus::new();
+
+		// Registered while the node is built, before any start.
+		status.register_tx(&txid_a, &script);
+		status.register_output(watched_output(3));
+		start(&mut status);
+		let expected_txs = HashSet::from([(txid_a, script.clone())]);
+		let expected_outputs = HashSet::from([watched_output(3)]);
+		let first = status.client().unwrap();
+		assert!(unconnected_registrations(&first) == (expected_txs, expected_outputs));
+
+		// Registered while running, twice over: the second one changes nothing.
+		status.register_tx(&txid_b, &script);
+		status.register_tx(&txid_b, &script);
+		status.register_output(watched_output(4));
+
+		// A stop, or a start that failed and was rolled back, then another start: its client
+		// watches everything again, not only what gets registered from then on.
+		assert!(Arc::ptr_eq(&status.stop().unwrap(), &first));
+		assert!(status.client().is_none());
+		status.register_output(watched_output(5));
+		start(&mut status);
+		let second = status.client().unwrap();
+		assert!(!Arc::ptr_eq(&first, &second));
+		let expected_txs = HashSet::from([(txid_a, script.clone()), (txid_b, script)]);
+		let expected_outputs =
+			HashSet::from([watched_output(3), watched_output(4), watched_output(5)]);
+		assert!(unconnected_registrations(&second) == (expected_txs, expected_outputs));
+	}
+
+	#[test]
+	fn failed_start_leaves_the_chain_source_startable() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		drop(listener);
+		let logger = Arc::new(Logger::new_log_facade());
+		let runtime = Runtime::new(Arc::clone(&logger)).unwrap();
+		let mut status = ElectrumRuntimeStatus::new();
+		status.register_output(watched_output(3));
+
+		let start = |status: &mut ElectrumRuntimeStatus| {
+			status.start(
+				format!("tcp://{}", addr),
+				runtime.handle().clone(),
+				Arc::new(Config::default()),
+				Arc::clone(&logger),
+				2,
+				false,
+			)
+		};
+		assert!(matches!(start(&mut status), Err(Error::ConnectionFailed)));
+		assert!(status.client().is_none());
+
+		let _server = FakeElectrumServer::start_on(TcpListener::bind(addr).unwrap());
+		start(&mut status).unwrap();
+		let (_, outputs) = unconnected_registrations(&status.client().unwrap());
+		assert!(outputs == HashSet::from([watched_output(3)]));
+	}
+
 	#[test]
 	fn additional_wallets_get_their_own_connection_opened_once() {
 		let server = FakeElectrumServer::start();
@@ -1883,6 +2465,7 @@ mod tests {
 			Arc::new(Config::default()),
 			logger,
 			2,
+			true,
 		)
 		.unwrap()
 	}
@@ -2167,6 +2750,7 @@ mod tests {
 				Arc::new(Config::default()),
 				logger,
 				1,
+				true,
 			)
 			.unwrap(),
 		);
