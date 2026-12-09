@@ -75,6 +75,13 @@ pub(crate) const RGS_SYNC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 // The time in-between external scores sync attempts.
 pub(crate) const EXTERNAL_PATHFINDING_SCORES_SYNC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+// The waits before retrying an external scores sync whose download did not come through: one per
+// failure in a row, the last one from then on, until a download does and the interval above
+// applies again. The scores
+// are not cached, so until then the node routes on its own scores alone.
+pub(crate) const EXTERNAL_PATHFINDING_SCORES_SYNC_RETRY_BACKOFFS: [Duration; 3] =
+	[Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(5 * 60)];
+
 // The time in-between node announcement broadcast attempts.
 pub(crate) const NODE_ANN_BCAST_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
@@ -111,8 +118,14 @@ pub const WALLET_KEYS_SEED_LEN: usize = 64;
 /// cannot be encoded as a hardened child number.
 pub const MAX_ONCHAIN_WALLET_ACCOUNT_INDEX: u32 = (1 << 31) - 1;
 
-// The timeout after which we abort a external scores sync operation.
-pub(crate) const EXTERNAL_PATHFINDING_SCORES_SYNC_TIMEOUT_SECS: u64 = 5;
+// The timeout after which we abort a external scores sync operation. It covers the whole download,
+// headers and body: the scores are several MB, which at 1 Mbit/s take most of a minute, and the
+// download runs in the background, where a failure is retried.
+pub(crate) const EXTERNAL_PATHFINDING_SCORES_SYNC_TIMEOUT_SECS: u64 = 60;
+
+// The largest external scores download we accept, well above the few MB the scores take, so that
+// a wrong or hostile server cannot make the node buffer an unbounded response.
+pub(crate) const EXTERNAL_PATHFINDING_SCORES_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Supported Bitcoin address types for the on-chain wallet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

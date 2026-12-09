@@ -29,7 +29,7 @@ use lightning::ln::peer_handler::{IgnoringMessageHandler, MessageHandler};
 use lightning::routing::gossip::NodeAlias;
 use lightning::routing::router::DefaultRouter;
 use lightning::routing::scoring::{
-	ChannelLiquidities, CombinedScorer, ProbabilisticScorer, ProbabilisticScoringDecayParameters,
+	CombinedScorer, ProbabilisticScorer, ProbabilisticScoringDecayParameters,
 	ProbabilisticScoringFeeParameters,
 };
 use lightning::sign::{EntropySource, InMemorySigner, NodeSigner, SignerProvider};
@@ -41,7 +41,7 @@ use lightning::util::persist::{
 	OUTPUT_SWEEPER_PERSISTENCE_SECONDARY_NAMESPACE, SCORER_PERSISTENCE_KEY,
 	SCORER_PERSISTENCE_PRIMARY_NAMESPACE, SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
 };
-use lightning::util::ser::{Readable, ReadableArgs};
+use lightning::util::ser::ReadableArgs;
 use lightning::util::sweep::OutputSweeper;
 use lightning::{log_info, log_trace, log_warn};
 use lightning_persister::fs_store::FilesystemStore;
@@ -64,7 +64,6 @@ use crate::io::local_graph_store::read_local_graph_cache;
 use crate::io::sqlite_store::SqliteStore;
 use crate::io::utils::{
 	read_network_graph, read_node_metrics, read_payments_async, write_node_metrics,
-	EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
 };
 use crate::io::vss_store::{StoreFence, VssStore};
 use crate::io::{
@@ -73,6 +72,7 @@ use crate::io::{
 	PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE, PEER_INFO_PERSISTENCE_KEY,
 	PEER_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PEER_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
 };
+use crate::lightning_activity::LightningActivity;
 use crate::liquidity::{
 	LSPS1ClientConfig, LSPS2ClientConfig, LSPS2ServiceConfig, LiquiditySourceBuilder,
 };
@@ -2178,10 +2178,9 @@ fn build_with_store_internal(
 		};
 
 	// Read channel monitors and scorer data in parallel
-	let (monitors_result, scorer_data_res, external_scores_data_res) = {
+	let (monitors_result, scorer_data_res) = {
 		let persister_clone = Arc::clone(&persister);
 		let store1 = Arc::clone(&kv_store);
-		let store2 = Arc::clone(&kv_store);
 
 		runtime.block_on(async {
 			tokio::join!(
@@ -2195,13 +2194,6 @@ fn build_with_store_internal(
 					SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
 					SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
 					SCORER_PERSISTENCE_KEY,
-				),
-				// Task 3: read external scores (async)
-				KVStore::read(
-					&*store2,
-					SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
-					SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
-					EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
 				),
 			)
 		})
@@ -2266,27 +2258,9 @@ fn build_with_store_internal(
 
 	let scorer = Arc::new(Mutex::new(CombinedScorer::new(local_scorer)));
 
-	// Deserialize and merge external pathfinding scores
-	match external_scores_data_res {
-		Ok(data) => {
-			let mut reader = Cursor::new(data);
-			match ChannelLiquidities::read(&mut reader) {
-				Ok(external_scores) => {
-					scorer.lock().unwrap().merge(external_scores, cur_time);
-					log_trace!(logger, "External scores from cache merged successfully");
-				},
-				Err(e) => {
-					log_error!(logger, "Failed to deserialize external scores: {}", e);
-					return Err(BuildError::ReadFailed);
-				},
-			}
-		},
-		Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => {},
-		Err(e) => {
-			log_error!(logger, "Error while reading external scores from cache: {}", e);
-			return Err(BuildError::ReadFailed);
-		},
-	}
+	// External pathfinding scores are not cached anywhere: the scores sync downloads them again
+	// once the node has a channel. A copy an earlier version stored in the `KVStore` is not read,
+	// and is removed in the background after start.
 
 	let scoring_fee_params = config
 		.scoring_fee_params
@@ -2738,6 +2712,7 @@ fn build_with_store_internal(
 		async_payments_role,
 		runtime_sync_intervals: Arc::new(RwLock::new(RuntimeSyncIntervals::default())),
 		local_rgs_timestamp,
+		lightning_activity: Arc::new(LightningActivity::new()),
 		runtime,
 	})
 }
