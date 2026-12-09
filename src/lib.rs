@@ -2964,9 +2964,9 @@ mod tests {
 		assert_eq!(test.rgs_requests.load(Ordering::SeqCst), 0);
 		assert_eq!(test.scores_requests.load(Ordering::SeqCst), 0);
 
-		// A peer's channel request, handled as the event handler does every event, starts both.
+		// A channel event, handled as the event handler does every event, starts both.
 		event::note_channel_activity(
-			&event::test_open_channel_request(),
+			&event::test_channel_pending(),
 			&node.lightning_activity,
 			&node.logger,
 		);
@@ -3013,7 +3013,7 @@ mod tests {
 		assert_eq!(test.scores_requests.load(Ordering::SeqCst), 0);
 
 		event::note_channel_activity(
-			&event::test_open_channel_request(),
+			&event::test_channel_pending(),
 			&node.lightning_activity,
 			&node.logger,
 		);
