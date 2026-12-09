@@ -40,6 +40,7 @@ use crate::io::{
 	EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
 	EVENT_QUEUE_PERSISTENCE_SECONDARY_NAMESPACE,
 };
+use crate::lightning_activity::LightningActivity;
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::asynchronous::om_mailbox::OnionMessageMailbox;
@@ -1130,6 +1131,68 @@ impl Future for EventFuture {
 	}
 }
 
+/// Whether `event` reports a channel being opened: by us (`FundingGenerationReady`), or one in
+/// either direction progressing (`ChannelPending`, `ChannelReady`). A peer's `OpenChannelRequest`
+/// does not count: the handler may still reject it, and an accepted one reaches `ChannelPending`.
+fn is_channel_opening_event(event: &LdkEvent) -> bool {
+	matches!(
+		event,
+		LdkEvent::FundingGenerationReady { .. }
+			| LdkEvent::ChannelPending { .. }
+			| LdkEvent::ChannelReady { .. }
+	)
+}
+
+/// Starts the background syncs a node without channels deferred, on the first event that reports a
+/// channel being opened in either direction. Called for every event the node handles.
+pub(crate) fn note_channel_activity<L: Deref>(
+	event: &LdkEvent, lightning_activity: &LightningActivity, logger: &L,
+) where
+	L::Target: LdkLogger,
+{
+	if is_channel_opening_event(event) && lightning_activity.activate() {
+		log_info!(
+			logger,
+			"First channel activity: starting the deferred gossip and pathfinding scores syncs."
+		);
+	}
+}
+
+/// A channel that has been negotiated and is waiting for its funding to confirm.
+#[cfg(test)]
+pub(crate) fn test_channel_pending() -> LdkEvent {
+	LdkEvent::ChannelPending {
+		channel_id: ChannelId([1u8; 32]),
+		user_channel_id: 1,
+		former_temporary_channel_id: None,
+		counterparty_node_id: PublicKey::from_slice(&[2u8; 33]).unwrap(),
+		funding_txo: OutPoint::null(),
+		channel_type: Some(lightning_types::features::ChannelTypeFeatures::only_static_remote_key()),
+		funding_redeem_script: None,
+	}
+}
+
+/// An inbound channel request, as a peer's `open_channel` raises it.
+#[cfg(test)]
+pub(crate) fn test_open_channel_request() -> LdkEvent {
+	LdkEvent::OpenChannelRequest {
+		temporary_channel_id: ChannelId([1u8; 32]),
+		counterparty_node_id: PublicKey::from_slice(&[2u8; 33]).unwrap(),
+		funding_satoshis: 100_000,
+		channel_negotiation_type: lightning::events::InboundChannelFunds::PushMsat(0),
+		channel_type: lightning_types::features::ChannelTypeFeatures::only_static_remote_key(),
+		is_announced: false,
+		params: lightning::ln::msgs::ChannelParameters {
+			dust_limit_satoshis: 354,
+			max_htlc_value_in_flight_msat: 100_000_000,
+			htlc_minimum_msat: 1,
+			commitment_feerate_sat_per_1000_weight: 253,
+			to_self_delay: 144,
+			max_accepted_htlcs: 483,
+		},
+	}
+}
+
 pub(crate) struct EventHandler<L: Deref + Clone + Sync + Send + 'static>
 where
 	L::Target: LdkLogger,
@@ -1150,6 +1213,7 @@ where
 	static_invoice_store: Option<StaticInvoiceStore>,
 	onion_messenger: Arc<OnionMessenger>,
 	om_mailbox: Option<Arc<OnionMessageMailbox>>,
+	lightning_activity: Arc<LightningActivity>,
 }
 
 impl<L: Deref + Clone + Sync + Send + 'static> EventHandler<L>
@@ -1165,7 +1229,7 @@ where
 		payment_store: Arc<PaymentStore>, peer_store: Arc<PeerStore<L>>,
 		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
 		om_mailbox: Option<Arc<OnionMessageMailbox>>, runtime: Arc<RuntimeControl>, logger: L,
-		config: Arc<Config>,
+		config: Arc<Config>, lightning_activity: Arc<LightningActivity>,
 	) -> Self {
 		Self {
 			event_queue,
@@ -1184,6 +1248,7 @@ where
 			static_invoice_store,
 			onion_messenger,
 			om_mailbox,
+			lightning_activity,
 		}
 	}
 
@@ -1205,6 +1270,7 @@ where
 	}
 
 	pub async fn handle_event(&self, event: LdkEvent) -> Result<(), ReplayEvent> {
+		note_channel_activity(&event, &self.lightning_activity, &self.logger);
 		match event {
 			LdkEvent::FundingGenerationReady {
 				temporary_channel_id,
@@ -2535,6 +2601,67 @@ mod tests {
 
 	use super::*;
 	use crate::io::test_utils::InMemoryStore;
+
+	#[test]
+	fn first_channel_opening_event_activates_once_and_other_events_never() {
+		let logger = Arc::new(TestLogger::new());
+		let activity = LightningActivity::new();
+		activity.reset(false);
+
+		let node_id = PublicKey::from_slice(&[2u8; 33]).unwrap();
+		let unrelated = LdkEvent::ConnectionNeeded { node_id, addresses: Vec::new() };
+		note_channel_activity(&unrelated, &activity, &logger);
+		assert!(!activity.is_active());
+
+		// A peer asks to open a channel to us: the handler may still reject it, so nothing starts.
+		note_channel_activity(&test_open_channel_request(), &activity, &logger);
+		assert!(!activity.is_active());
+
+		// The channel was accepted and negotiated: the node's first channel activity.
+		note_channel_activity(&test_channel_pending(), &activity, &logger);
+		assert!(activity.is_active());
+		note_channel_activity(&test_channel_pending(), &activity, &logger);
+		assert!(activity.is_active());
+	}
+
+	#[test]
+	fn channel_opening_events_count_as_channel_activity() {
+		let counterparty_node_id = PublicKey::from_slice(&[2u8; 33]).unwrap();
+		let funding_txo = OutPoint::null();
+		let channel_type = lightning_types::features::ChannelTypeFeatures::only_static_remote_key();
+		let pending = LdkEvent::ChannelPending {
+			channel_id: ChannelId([1u8; 32]),
+			user_channel_id: 1,
+			former_temporary_channel_id: None,
+			counterparty_node_id,
+			funding_txo,
+			channel_type: Some(channel_type.clone()),
+			funding_redeem_script: None,
+		};
+		let ready = LdkEvent::ChannelReady {
+			channel_id: ChannelId([1u8; 32]),
+			user_channel_id: 1,
+			counterparty_node_id,
+			funding_txo: Some(funding_txo),
+			channel_type,
+		};
+		let funding_generation_ready = LdkEvent::FundingGenerationReady {
+			temporary_channel_id: ChannelId([1u8; 32]),
+			counterparty_node_id,
+			channel_value_satoshis: 100_000,
+			output_script: bitcoin::ScriptBuf::new(),
+			user_channel_id: 1,
+		};
+		let open_channel_request = test_open_channel_request();
+		assert!(!is_channel_opening_event(&open_channel_request));
+		assert!(is_channel_opening_event(&pending));
+		assert!(is_channel_opening_event(&ready));
+		assert!(is_channel_opening_event(&funding_generation_ready));
+
+		let unrelated =
+			LdkEvent::ConnectionNeeded { node_id: counterparty_node_id, addresses: Vec::new() };
+		assert!(!is_channel_opening_event(&unrelated));
+	}
 
 	#[tokio::test]
 	async fn event_queue_persistence() {

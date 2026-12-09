@@ -91,6 +91,7 @@ mod gossip;
 pub mod graph;
 mod hex_utils;
 pub mod io;
+mod lightning_activity;
 pub mod liquidity;
 pub mod logger;
 mod message_handler;
@@ -138,8 +139,8 @@ use fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
 use ffi::*;
 use gossip::GossipSource;
 use graph::NetworkGraph;
-use io::utils::write_node_metrics;
 pub use io::utils::{derive_node_secret_from_mnemonic, generate_entropy_mnemonic};
+use io::utils::{remove_legacy_external_pathfinding_scores_cache, write_node_metrics};
 use io::vss_store::{start_marked_live, StoreFence};
 use lightning::chain::channelmonitor::Balance as LdkBalance;
 use lightning::chain::BestBlock;
@@ -153,6 +154,7 @@ use lightning::ln::msgs::SocketAddress;
 use lightning::ln::types::ChannelId;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
+use lightning_activity::{has_nothing_to_watch, is_routing_idle, LightningActivity};
 use lightning_background_processor::process_events_async;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -231,6 +233,9 @@ pub struct Node {
 	runtime_sync_intervals: Arc<RwLock<RuntimeSyncIntervals>>,
 	/// Shared RGS timestamp used by LocalGraphStore to persist the timestamp alongside the graph.
 	local_rgs_timestamp: Arc<AtomicU32>,
+	/// Whether the node has had a channel since it was started. Routing-only background syncs
+	/// wait for it.
+	lightning_activity: Arc<LightningActivity>,
 	// Keep the runtime owner last so all runtime-dependent node fields are dropped first.
 	runtime: Runtime,
 }
@@ -337,6 +342,13 @@ impl Node {
 	/// After this returns, the [`Node`] instance can be controlled via the provided API methods in
 	/// a thread-safe manner.
 	///
+	/// If this fails before the node is running, everything it had started is stopped again and
+	/// `start` may be called again, unless the error says otherwise below.
+	///
+	/// A node without channels, open or pending, only starts Rapid Gossip Sync and the external
+	/// pathfinding scores sync once it gets its first channel. Closed channels that are not fully
+	/// resolved yet do not start them: they are still watched and swept on chain as before.
+	///
 	/// In bindings builds, a panic anywhere in the library stops every running node. A node built
 	/// before the panic then returns [`Error::PersistenceFailed`] here: build a new [`Node`].
 	///
@@ -392,16 +404,72 @@ impl Node {
 	}
 
 	fn start_services(&self) -> Result<(), Error> {
+		let res = self.try_start_services();
+		// A failed background processor still needs `stop`, which cleans up. Any other failure
+		// happened before the processor was spawned and leaves the node stopped, so that `start`
+		// can be called again.
+		if res.is_err() && !self.background_processor_failed.load(Ordering::Acquire) {
+			self.stop_services_of_failed_start();
+		}
+		res
+	}
+
+	/// Stops what a failed `start` had started before the background processor was spawned.
+	fn stop_services_of_failed_start(&self) {
+		log_info!(self.logger, "Startup failed, stopping the services it had started.");
+		// Whatever this start's panic guard or processor still reports belongs to a past start.
+		self.background_processor_generation.fetch_add(1, Ordering::AcqRel);
+		self.runtime.close_task_admission();
+		self.chain_source.begin_shutdown();
+		if self.stop_sender.send(()).is_err() {
+			log_trace!(self.logger, "No background task was waiting for the shutdown signal.");
+		}
+		self.runtime.abort_cancellable_background_tasks();
+		self.runtime.wait_on_background_tasks();
+		self.chain_source.stop();
+	}
+
+	/// Whether the node has no channel to route over, see [`is_routing_idle`].
+	fn routing_is_idle(&self) -> bool {
+		is_routing_idle(self.channel_manager.list_channels().len())
+	}
+
+	/// Whether the node has nothing on chain to watch for Lightning, see
+	/// [`has_nothing_to_watch`].
+	fn has_nothing_to_watch(&self) -> bool {
+		has_nothing_to_watch(
+			self.channel_manager.list_channels().len(),
+			self.chain_monitor.list_monitors().len(),
+			self.output_sweeper.tracked_spendable_outputs().len(),
+		)
+	}
+
+	fn try_start_services(&self) -> Result<(), Error> {
 		let background_processor_generation =
 			self.background_processor_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 		// Before anything else, so that a panic during startup is caught too.
 		#[cfg(feature = "uniffi")]
 		self.spawn_panic_guard(background_processor_generation);
 
+		// Without a channel there is nothing to route over, so the syncs that only serve routing
+		// wait for the first one. Closed channels' monitors and outputs left to sweep need no
+		// route: they are claimed and swept on chain.
+		let routing_idle = self.routing_is_idle();
+		self.lightning_activity.reset(!routing_idle);
+		if routing_idle {
+			log_info!(
+				self.logger,
+				"No channels: deferring gossip and pathfinding scores syncs until the first channel.",
+			);
+		}
+		// What is left to watch on chain is synced either way. Only with nothing to watch is the
+		// connection for it opened by the first Lightning sync rather than here.
+		let nothing_to_watch = self.has_nothing_to_watch();
+
 		// Start up any runtime-dependant chain sources (e.g. Electrum)
 		// Electrum needs execution access without owning the runtime lifecycle.
 		let runtime_handle = self.runtime.handle().clone();
-		self.chain_source.start(runtime_handle).map_err(|e| {
+		self.chain_source.start(runtime_handle, nothing_to_watch).map_err(|e| {
 			log_error!(self.logger, "Failed to start chain syncing: {}", e);
 			e
 		})?;
@@ -425,7 +493,18 @@ impl Node {
 			let gossip_peer_store = Arc::clone(&self.peer_store);
 			let gossip_peer_recovery_exclusions = Arc::clone(&self.rgs_peer_recovery_exclusions);
 			let mut stop_gossip_sync = self.stop_sender.subscribe();
+			let mut lightning_active = self.lightning_activity.subscribe();
 			self.runtime.spawn_cancellable_background_task(async move {
+				tokio::select! {
+					_ = stop_gossip_sync.changed() => {
+						log_debug!(
+							gossip_sync_logger,
+							"Stopping background syncing RGS gossip data.",
+						);
+						return;
+					}
+					_ = lightning_active.wait_until_active() => {}
+				}
 				let mut interval = tokio::time::interval(RGS_SYNC_INTERVAL);
 				loop {
 					tokio::select! {
@@ -490,8 +569,26 @@ impl Node {
 				Arc::clone(&self.logger),
 				self.runtime.control(),
 				self.stop_sender.subscribe(),
+				self.lightning_activity.subscribe(),
 			);
 		}
+
+		// Earlier versions cached the external scores in the store. Nothing reads that copy
+		// anymore: remove it in the background, where it can neither delay nor fail the start,
+		// until one removal has gone through.
+		let legacy_cache_store = Arc::clone(&self.kv_store);
+		let legacy_cache_logger = Arc::clone(&self.logger);
+		let legacy_cache_dir = self.config.storage_dir_path.clone();
+		let legacy_cache_node_id = self.node_id();
+		self.runtime.spawn_cancellable_background_task(async move {
+			remove_legacy_external_pathfinding_scores_cache(
+				legacy_cache_store,
+				&legacy_cache_dir,
+				&legacy_cache_node_id,
+				legacy_cache_logger,
+			)
+			.await;
+		});
 
 		if let Some(listening_addresses) = &self.config.listening_addresses {
 			// Setup networking
@@ -729,6 +826,7 @@ impl Node {
 			self.runtime.control(),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
+			Arc::clone(&self.lightning_activity),
 		));
 
 		// Setup background processing
@@ -1499,6 +1597,13 @@ impl Node {
 					"Initiated channel creation with peer {}. ",
 					peer_info.node_id
 				);
+				// The channel is about to exist: start the syncs a node without channels deferred.
+				if self.lightning_activity.activate() {
+					log_info!(
+						self.logger,
+						"First channel: starting the deferred gossip and pathfinding scores syncs."
+					);
+				}
 				self.runtime.block_on(
 					self.rgs_peer_recovery_exclusions
 						.add_peer_and_clear_exclusion(self.peer_store.as_ref(), peer_info),
@@ -2593,12 +2698,16 @@ pub(crate) fn total_anchor_channels_reserve_sats(
 #[cfg(test)]
 mod tests {
 	use std::future::Future;
+	use std::io::{BufRead, BufReader, Write};
+	use std::net::TcpListener;
 	use std::pin::Pin;
 	use std::str::FromStr;
-	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 	use std::sync::Arc;
-	use std::time::Duration;
+	use std::thread;
+	use std::time::{Duration, Instant};
 
+	use bitcoin::hashes::Hash;
 	use bitcoin::Network;
 	use lightning::io;
 	use lightning::util::persist::{KVStore, KVStoreSync};
@@ -2606,7 +2715,7 @@ mod tests {
 	use super::*;
 	use crate::builder::NodeBuilder;
 	use crate::config::Config;
-	use crate::io::test_utils::InMemoryStore;
+	use crate::io::test_utils::{random_storage_path, InMemoryStore};
 
 	struct FailNextWriteStore {
 		inner: InMemoryStore,
@@ -2743,6 +2852,176 @@ mod tests {
 		assert!(node.status().is_running);
 		assert!(!node.background_processor_failed.load(Ordering::Acquire));
 		*node.is_running.write().unwrap() = false;
+	}
+
+	// Answers fee estimates with a rate and every other Electrum call with an empty result.
+	fn serve_electrum_stub() -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("tcp://{}", listener.local_addr().unwrap());
+		thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(stream) = stream else { return };
+				thread::spawn(move || {
+					let mut writer = stream.try_clone().unwrap();
+					let mut reader = BufReader::new(stream);
+					let mut line = String::new();
+					while reader.read_line(&mut line).unwrap_or(0) > 0 {
+						let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+						line.clear();
+						let result = match request["method"].as_str() {
+							Some("blockchain.estimatefee") => serde_json::json!(0.00001),
+							_ => serde_json::Value::Null,
+						};
+						let response = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+						if writeln!(writer, "{}", response).is_err() {
+							return;
+						}
+					}
+				});
+			}
+		});
+		url
+	}
+
+	// Stands in for a Rapid Gossip Sync or scores server: counts the requests made to it and
+	// answers none.
+	fn serve_request_counter() -> (String, Arc<AtomicUsize>) {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/snapshot", listener.local_addr().unwrap());
+		let requests = Arc::new(AtomicUsize::new(0));
+		let counted = Arc::clone(&requests);
+		thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(_stream) = stream else { return };
+				counted.fetch_add(1, Ordering::SeqCst);
+			}
+		});
+		(url, requests)
+	}
+
+	struct RoutingSyncTestNode {
+		node: Node,
+		rgs_requests: Arc<AtomicUsize>,
+		scores_requests: Arc<AtomicUsize>,
+		storage_dir: std::path::PathBuf,
+	}
+
+	// A node with no channels whose Electrum, Rapid Gossip Sync and scores servers are local stubs.
+	fn routing_sync_test_node(listening_address: Option<SocketAddress>) -> RoutingSyncTestNode {
+		let (rgs_url, rgs_requests) = serve_request_counter();
+		let (scores_url, scores_requests) = serve_request_counter();
+		let storage_dir = random_storage_path();
+		let config = Config {
+			network: Network::Regtest,
+			storage_dir_path: storage_dir.to_str().unwrap().to_owned(),
+			listening_addresses: listening_address.map(|address| vec![address]),
+			..Config::default()
+		};
+		let mut builder = NodeBuilder::from_config(config);
+		builder.set_chain_source_electrum(serve_electrum_stub(), None);
+		builder.set_gossip_source_rgs(rgs_url);
+		builder.set_pathfinding_scores_source(scores_url);
+		builder.set_entropy_seed_bytes([42u8; 64]);
+		builder.set_log_facade_logger();
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let node = builder.build_with_store(store).unwrap();
+		RoutingSyncTestNode { node, rgs_requests, scores_requests, storage_dir }
+	}
+
+	fn wait_for_request(requests: &AtomicUsize) {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while requests.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(20));
+		}
+		assert!(requests.load(Ordering::SeqCst) > 0);
+	}
+
+	#[test]
+	fn failed_start_can_be_retried_and_idle_node_parks_routing_syncs_until_a_channel_event() {
+		// The node's listening port is taken.
+		let taken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let listening_address =
+			SocketAddress::from_str(&taken_listener.local_addr().unwrap().to_string()).unwrap();
+		let test = routing_sync_test_node(Some(listening_address));
+		let node = &test.node;
+		assert!(node.routing_is_idle());
+		assert!(node.has_nothing_to_watch());
+
+		// This start fails after it connected the chain source and spawned its sync, gossip and
+		// scores tasks, which are stopped again.
+		assert!(matches!(node.start(), Err(Error::InvalidSocketAddress)));
+		assert!(!node.status().is_running);
+		assert!(matches!(node.stop(), Err(Error::NotRunning)));
+
+		// With the port free, the same node starts.
+		drop(taken_listener);
+		node.start().unwrap();
+		assert!(node.status().is_running);
+
+		// No channel: the routing syncs stay parked.
+		assert!(!node.lightning_activity.is_active());
+		thread::sleep(Duration::from_secs(1));
+		assert_eq!(test.rgs_requests.load(Ordering::SeqCst), 0);
+		assert_eq!(test.scores_requests.load(Ordering::SeqCst), 0);
+
+		// A channel event, handled as the event handler does every event, starts both.
+		event::note_channel_activity(
+			&event::test_channel_pending(),
+			&node.lightning_activity,
+			&node.logger,
+		);
+		assert!(node.lightning_activity.is_active());
+		wait_for_request(&test.rgs_requests);
+		wait_for_request(&test.scores_requests);
+
+		node.stop().unwrap();
+		let _ = std::fs::remove_dir_all(&test.storage_dir);
+	}
+
+	#[test]
+	fn node_with_closed_channel_state_watches_at_once_and_parks_its_routing_syncs() {
+		let test = routing_sync_test_node(None);
+		let node = &test.node;
+
+		// What a closed channel leaves behind: an output the sweeper still tracks, and no channel.
+		let output = lightning::sign::SpendableOutputDescriptor::StaticOutput {
+			outpoint: lightning::chain::transaction::OutPoint {
+				txid: bitcoin::Txid::from_byte_array([7u8; 32]),
+				index: 0,
+			},
+			output: bitcoin::TxOut {
+				value: Amount::from_sat(10_000),
+				script_pubkey: bitcoin::ScriptBuf::new(),
+			},
+			channel_keys_id: None,
+		};
+		node.runtime
+			.block_on(node.output_sweeper.track_spendable_outputs(vec![output], None, false, None))
+			.unwrap();
+		assert!(node.channel_manager.list_channels().is_empty());
+		assert!(node.routing_is_idle());
+		assert!(!node.has_nothing_to_watch());
+
+		node.start().unwrap();
+		// Something to watch: the Lightning sync's connection was opened in `start`.
+		assert_eq!(node.chain_source.electrum_tx_sync_connected(), Some(true));
+
+		// No channel to route over: neither sync runs until a channel event.
+		assert!(!node.lightning_activity.is_active());
+		thread::sleep(Duration::from_secs(1));
+		assert_eq!(test.rgs_requests.load(Ordering::SeqCst), 0);
+		assert_eq!(test.scores_requests.load(Ordering::SeqCst), 0);
+
+		event::note_channel_activity(
+			&event::test_channel_pending(),
+			&node.lightning_activity,
+			&node.logger,
+		);
+		wait_for_request(&test.rgs_requests);
+		wait_for_request(&test.scores_requests);
+
+		node.stop().unwrap();
+		let _ = std::fs::remove_dir_all(&test.storage_dir);
 	}
 
 	#[test]

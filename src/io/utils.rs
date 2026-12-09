@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::Write;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bdk_chain::indexer::keychain_txout::ChangeSet as BdkIndexerChangeSet;
@@ -19,12 +19,11 @@ use bdk_chain::ConfirmationBlockTime;
 use bdk_wallet::ChangeSet as BdkWalletChangeSet;
 use bip39::Mnemonic;
 use bitcoin::bip32::{ChildNumber, Xpriv};
-use bitcoin::secp256k1::Secp256k1;
+use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::Network;
 use lightning::io::Cursor;
 use lightning::ln::msgs::DecodeError;
 use lightning::routing::gossip::NetworkGraph;
-use lightning::routing::scoring::ChannelLiquidities;
 use lightning::util::persist::{
 	KVStore, KVStoreSync, KVSTORE_NAMESPACE_KEY_ALPHABET, KVSTORE_NAMESPACE_KEY_MAX_LEN,
 	NETWORK_GRAPH_PERSISTENCE_KEY, NETWORK_GRAPH_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -42,12 +41,29 @@ use crate::config::WALLET_KEYS_SEED_LEN;
 use crate::io::{
 	NODE_METRICS_KEY, NODE_METRICS_PRIMARY_NAMESPACE, NODE_METRICS_SECONDARY_NAMESPACE,
 };
-use crate::logger::{log_error, LdkLogger, Logger};
+use crate::logger::{log_error, log_info, log_trace, LdkLogger, Logger};
 use crate::types::{DynStore, WordCount};
 use crate::wallet::ser::{ChangeSetDeserWrapper, ChangeSetSerWrapper};
 use crate::{Error, NodeMetrics, PaymentDetails};
 
-pub const EXTERNAL_PATHFINDING_SCORES_CACHE_KEY: &str = "external_pathfinding_scores_cache";
+/// The key under which earlier versions cached the external pathfinding scores in the `KVStore`,
+/// in the scorer's namespace. The scores are no longer cached, so nothing reads or writes it.
+pub(crate) const LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_KEY: &str =
+	"external_pathfinding_scores_cache";
+
+/// The name, up to the node id that follows it, of an empty file in the storage directory that is
+/// written once the key above is gone from that node's store.
+pub(crate) const LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER_PREFIX: &str =
+	"external_pathfinding_scores_cache_removed_";
+
+fn legacy_external_pathfinding_scores_cache_removed_marker(
+	storage_dir_path: &str, node_id: &PublicKey,
+) -> PathBuf {
+	Path::new(storage_dir_path).join(format!(
+		"{}{}",
+		LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_REMOVED_MARKER_PREFIX, node_id
+	))
+}
 
 /// Generates a random [BIP 39] mnemonic with the specified word count.
 ///
@@ -179,32 +195,43 @@ where
 	})
 }
 
-/// Persist external pathfinding scores to the cache.
-pub(crate) async fn write_external_pathfinding_scores_to_cache<L: Deref>(
-	kv_store: Arc<DynStore>, data: &ChannelLiquidities, logger: L,
-) -> Result<(), Error>
-where
+/// Removes the external pathfinding scores an earlier version cached in the store, several MB that
+/// nothing reads anymore. Best effort: a failure is only logged, and the next start tries again.
+///
+/// Once the key is gone, a marker file in `storage_dir_path` keeps later starts from asking a
+/// remote store again. It is named after `node_id`, since a store belongs to a node: another
+/// wallet using the same directory still gets its own removal. The marker holds no data: without
+/// it the removal is simply repeated.
+pub(crate) async fn remove_legacy_external_pathfinding_scores_cache<L: Deref>(
+	kv_store: Arc<DynStore>, storage_dir_path: &str, node_id: &PublicKey, logger: L,
+) where
 	L::Target: LdkLogger,
 {
-	KVStore::write(
+	let marker_path =
+		legacy_external_pathfinding_scores_cache_removed_marker(storage_dir_path, node_id);
+	if marker_path.exists() {
+		return;
+	}
+	// Not lazy: the removal is made, and its outcome known, within the task that awaits this.
+	let removal = KVStore::remove(
 		&*kv_store,
 		SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
 		SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
-		EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
-		data.encode(),
-	)
-	.await
-	.map_err(|e| {
-		log_error!(
-			logger,
-			"Writing data to key {}/{}/{} failed due to: {}",
-			NODE_METRICS_PRIMARY_NAMESPACE,
-			NODE_METRICS_SECONDARY_NAMESPACE,
-			EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
-			e
-		);
-		Error::PersistenceFailed
-	})
+		LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_KEY,
+		false,
+	);
+	match removal.await {
+		Ok(()) => {},
+		Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => {},
+		Err(e) => {
+			log_info!(logger, "Failed to remove the former external scores cache: {}", e);
+			return;
+		},
+	}
+	let marked = fs::create_dir_all(storage_dir_path).and_then(|_| fs::write(&marker_path, []));
+	if let Err(e) = marked {
+		log_trace!(logger, "Failed to note the former external scores cache as removed: {}", e);
+	}
 }
 
 /// Read previously persisted payments information from the store (async version).
@@ -629,9 +656,156 @@ pub(crate) fn read_bdk_wallet_change_set(
 
 #[cfg(test)]
 mod tests {
+	use std::future::Future;
+	use std::pin::Pin;
+
 	use lightning::sign::KeysManager as LdkKeysManager;
 
 	use super::*;
+	use crate::io::test_utils::{random_storage_path, InMemoryStore};
+
+	#[tokio::test]
+	async fn legacy_external_scores_cache_is_removed_once_and_nothing_else() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let logger = Arc::new(Logger::new_log_facade());
+		let dir = random_storage_path();
+		let dir = dir.to_str().unwrap();
+		let node_id = test_node_id(2);
+		let marker = legacy_external_pathfinding_scores_cache_removed_marker(dir, &node_id);
+		let (primary, secondary) =
+			(SCORER_PERSISTENCE_PRIMARY_NAMESPACE, SCORER_PERSISTENCE_SECONDARY_NAMESPACE);
+		let scorer_key = lightning::util::persist::SCORER_PERSISTENCE_KEY;
+		let legacy_key = LEGACY_EXTERNAL_PATHFINDING_SCORES_CACHE_KEY;
+		KVStore::write(&*store, primary, secondary, legacy_key, vec![1; 8]).await.unwrap();
+		KVStore::write(&*store, primary, secondary, scorer_key, vec![2; 8]).await.unwrap();
+
+		let remove = || {
+			remove_legacy_external_pathfinding_scores_cache(
+				Arc::clone(&store),
+				dir,
+				&node_id,
+				Arc::clone(&logger),
+			)
+		};
+		assert!(!marker.exists());
+		remove().await;
+		let read = KVStore::read(&*store, primary, secondary, legacy_key).await;
+		assert_eq!(read.unwrap_err().kind(), lightning::io::ErrorKind::NotFound);
+		assert!(marker.exists());
+		// The node's own scorer stays.
+		let scorer = KVStore::read(&*store, primary, secondary, scorer_key).await;
+		assert_eq!(scorer.unwrap(), vec![2; 8]);
+
+		// Later starts leave the store alone, whatever it holds by then.
+		KVStore::write(&*store, primary, secondary, legacy_key, vec![3; 8]).await.unwrap();
+		remove().await;
+		let read = KVStore::read(&*store, primary, secondary, legacy_key).await;
+		assert_eq!(read.unwrap(), vec![3; 8]);
+
+		// Without the marker, e.g. after a restore, the removal is made again; a key that is
+		// already gone, e.g. after the app's own reset, is fine.
+		fs::remove_file(&marker).unwrap();
+		remove().await;
+		fs::remove_file(&marker).unwrap();
+		remove().await;
+		let read = KVStore::read(&*store, primary, secondary, legacy_key).await;
+		assert_eq!(read.unwrap_err().kind(), lightning::io::ErrorKind::NotFound);
+		assert!(marker.exists());
+
+		// Another wallet in the same directory has a store of its own, and gets its own removal.
+		let other_store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let other_node_id = test_node_id(3);
+		KVStore::write(&*other_store, primary, secondary, legacy_key, vec![4; 8]).await.unwrap();
+		remove_legacy_external_pathfinding_scores_cache(
+			Arc::clone(&other_store),
+			dir,
+			&other_node_id,
+			Arc::clone(&logger),
+		)
+		.await;
+		let read = KVStore::read(&*other_store, primary, secondary, legacy_key).await;
+		assert_eq!(read.unwrap_err().kind(), lightning::io::ErrorKind::NotFound);
+		assert!(
+			legacy_external_pathfinding_scores_cache_removed_marker(dir, &other_node_id).exists()
+		);
+		fs::remove_dir_all(dir).unwrap();
+	}
+
+	fn test_node_id(byte: u8) -> PublicKey {
+		let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
+		PublicKey::from_secret_key(&Secp256k1::new(), &secret_key)
+	}
+
+	#[tokio::test]
+	async fn failed_legacy_external_scores_cache_removal_is_tried_again() {
+		let store: Arc<DynStore> = Arc::new(FailingRemoveStore(InMemoryStore::new()));
+		let logger = Arc::new(Logger::new_log_facade());
+		let dir = random_storage_path();
+		let dir = dir.to_str().unwrap();
+		let node_id = test_node_id(2);
+		let marker = legacy_external_pathfinding_scores_cache_removed_marker(dir, &node_id);
+
+		remove_legacy_external_pathfinding_scores_cache(store, dir, &node_id, logger).await;
+		assert!(!marker.exists());
+	}
+
+	struct FailingRemoveStore(InMemoryStore);
+
+	impl KVStore for FailingRemoveStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send>>
+		{
+			KVStore::read(&self.0, primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + 'static + Send>> {
+			KVStore::write(&self.0, primary_namespace, secondary_namespace, key, buf)
+		}
+
+		fn remove(
+			&self, _primary_namespace: &str, _secondary_namespace: &str, _key: &str, _lazy: bool,
+		) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + 'static + Send>> {
+			Box::pin(async {
+				Err(lightning::io::Error::new(lightning::io::ErrorKind::Other, "store unreachable"))
+			})
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send>>
+		{
+			KVStore::list(&self.0, primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl KVStoreSync for FailingRemoveStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> Result<Vec<u8>, lightning::io::Error> {
+			KVStoreSync::read(&self.0, primary_namespace, secondary_namespace, key)
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> Result<(), lightning::io::Error> {
+			KVStoreSync::write(&self.0, primary_namespace, secondary_namespace, key, buf)
+		}
+
+		fn remove(
+			&self, _primary_namespace: &str, _secondary_namespace: &str, _key: &str, _lazy: bool,
+		) -> Result<(), lightning::io::Error> {
+			Err(lightning::io::Error::new(lightning::io::ErrorKind::Other, "store unreachable"))
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> Result<Vec<String>, lightning::io::Error> {
+			KVStoreSync::list(&self.0, primary_namespace, secondary_namespace)
+		}
+	}
 
 	#[test]
 	fn mnemonic_to_entropy_to_mnemonic() {
