@@ -1,4 +1,4 @@
-# 0.7.0-rc.91 (Synonym Fork)
+# 0.7.0-rc.92 (Synonym Fork)
 
 ## Bug Fixes
 
@@ -7,6 +7,7 @@
 - `start` retries an Electrum connection attempt that fails, and tries a second connection alongside one that stalls, with up to three attempts within the configured connection timeout plus 3 s in total, instead of failing with `ConnectionFailed` on the first error.
 - A `start` that fails now stops what it had started, so `start` can be called again on the same `Node`.
 - Fixed an Electrum-backed node that is stopped and started again no longer watching the outputs LDK registered before the stop, its channels' funding outputs included: every start now watches all of them.
+- Bump `serde_json` to 1.0.157.
 - An on-chain send from a monitored address type whose change went to the primary is now reported as a send, not as receiving its change, when the primary syncs first, such as after a restore.
 - An on-chain send that a sync reads as its own change, because the wallet it spent from is not loaded, now keeps its amount and fee instead of showing the change amount with no fee.
 - Fixed an additional wallets' sync pass hanging for up to its full deadline, and `sync_wallets` waiting with it, after a primary address type change: additional wallets now sync one after another on their Electrum connection, each within its own deadline.
