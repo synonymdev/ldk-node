@@ -39,6 +39,7 @@ use vss_client::util::retry::{
 };
 use vss_client::util::storable_builder::{EntropySource, StorableBuilder};
 
+use crate::io::lnurl_auth_jwt::note_vss_auth_rejection;
 use crate::io::utils::check_namespace_key_validity;
 use crate::logger::{LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
@@ -1037,7 +1038,17 @@ fn retry_policy() -> CustomRetryPolicy {
 		.with_max_attempts(100)
 		.with_max_total_delay(Duration::from_secs(180))
 		.with_max_jitter(Duration::from_millis(100))
-		.skip_retry_on_error(Box::new(|e: &VssError| is_permanent(e)) as _)
+		.skip_retry_on_error(Box::new(|e: &VssError| {
+			note_if_auth_rejected(e);
+			is_permanent(e)
+		}) as _)
+}
+
+// Lets cached LNURL-auth providers drop a token VSS no longer accepts before the next retry.
+fn note_if_auth_rejected(e: &VssError) {
+	if matches!(e, VssError::AuthError(..)) {
+		note_vss_auth_rejection();
+	}
 }
 
 fn is_permanent(e: &VssError) -> bool {
@@ -1054,7 +1065,10 @@ fn no_retry_policy() -> CustomRetryPolicy {
 		.with_max_attempts(1)
 		.with_max_total_delay(Duration::ZERO)
 		.with_max_jitter(Duration::ZERO)
-		.skip_retry_on_error(Box::new(|_: &VssError| true) as _)
+		.skip_retry_on_error(Box::new(|e: &VssError| {
+			note_if_auth_rejected(e);
+			true
+		}) as _)
 }
 
 async fn determine_and_write_schema_version(

@@ -806,17 +806,10 @@ impl NodeBuilder {
 				BuildError::KVStoreSetupFailed
 			})?;
 
-		// Reuse the provider, and with it the JWT, of an earlier build with the same auth key and
-		// settings, so a rebuild skips the LNURL-auth round trips.
-		let cache_key = VssAuthCacheKey::new(
-			&lnurl_auth_xprv,
-			&lnurl_auth_server_url,
-			key_domain.as_deref(),
-			&fixed_headers,
-		);
-		let header_provider = VSS_AUTH_CACHE.get_or_create(cache_key, || {
-			let provider: Arc<dyn VssHeaderProvider> = match key_domain {
-				None => Arc::new(
+		let key_domain = match key_domain {
+			Some(key_domain) => key_domain,
+			None => {
+				let header_provider = Arc::new(
 					LnurlAuthToJwtProvider::new(
 						lnurl_auth_xprv,
 						lnurl_auth_server_url,
@@ -826,20 +819,37 @@ impl NodeBuilder {
 						log_error!(logger, "Failed to create LnurlAuthToJwtProvider: {}", e);
 						BuildError::KVStoreSetupFailed
 					})?,
-				),
-				Some(key_domain) => Arc::new(
-					KeyDomainLnurlAuthProvider::new(
-						lnurl_auth_xprv,
-						lnurl_auth_server_url,
-						key_domain,
-						fixed_headers,
-					)
-					.map_err(|e| {
-						log_error!(logger, "Failed to create LNURL-auth provider: {}", e);
-						BuildError::KVStoreSetupFailed
-					})?,
-				),
-			};
+				);
+				return self.build_with_vss_store_and_header_provider(
+					vss_url,
+					store_id,
+					header_provider,
+				);
+			},
+		};
+
+		// Reuse the provider, and with it the JWT, of an earlier build with the same auth key and
+		// settings, so a rebuild skips the LNURL-auth round trips. Only this provider is cached:
+		// it fetches a new token after VSS rejects one, which the upstream provider does not.
+		let cache_key = VssAuthCacheKey::new(
+			&lnurl_auth_xprv,
+			&lnurl_auth_server_url,
+			&key_domain,
+			&fixed_headers,
+		);
+		let header_provider = VSS_AUTH_CACHE.get_or_create(cache_key, || {
+			let provider: Arc<dyn VssHeaderProvider> = Arc::new(
+				KeyDomainLnurlAuthProvider::new(
+					lnurl_auth_xprv,
+					lnurl_auth_server_url,
+					key_domain,
+					fixed_headers,
+				)
+				.map_err(|e| {
+					log_error!(logger, "Failed to create LNURL-auth provider: {}", e);
+					BuildError::KVStoreSetupFailed
+				})?,
+			);
 			Ok(provider)
 		})?;
 
@@ -849,8 +859,7 @@ impl NodeBuilder {
 			Arc::clone(&header_provider),
 		);
 		if res.is_err() {
-			// The token may be what failed, e.g. if the server no longer accepts it: the next
-			// build fetches a new one.
+			// The token may be what failed: the next build fetches a new one.
 			VSS_AUTH_CACHE.evict(cache_key, &header_provider);
 		}
 		res

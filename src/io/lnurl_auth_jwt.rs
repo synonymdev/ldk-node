@@ -14,8 +14,9 @@
 //! key (the JWT `sub` that VSS stores data under).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -37,14 +38,41 @@ const K1_QUERY_PARAM: &str = "k1";
 const SIG_QUERY_PARAM: &str = "sig";
 const KEY_QUERY_PARAM: &str = "key";
 const AUTHORIZATION: &str = "Authorization";
+// A token at least this old is fetched again after VSS rejects a request; see
+// `note_vss_auth_rejection`. Younger tokens are kept, so a server that rejects every token does
+// not get a new LNURL-auth round trip on every retry.
+const MIN_AGE_TO_REFRESH_AFTER_REJECTION: Duration = Duration::from_secs(30);
+
+// VSS auth rejections seen in this process.
+static VSS_AUTH_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Records that VSS rejected a request's authorization.
+///
+/// Providers are cached across builds (see `crate::io::vss_auth_cache`), so their token can
+/// outlive what the server accepts, e.g. after it revoked the token or rotated its signing key.
+/// After a rejection, each provider fetches a new token for its next request, unless its token is
+/// younger than `MIN_AGE_TO_REFRESH_AFTER_REJECTION`.
+pub(crate) fn note_vss_auth_rejection() {
+	VSS_AUTH_REJECTIONS.fetch_add(1, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone)]
 struct JwtToken {
 	token_str: String,
 	expiry: Option<SystemTime>,
+	fetched_at: Instant,
+	// `VSS_AUTH_REJECTIONS` as read before the token was fetched.
+	rejections_at_fetch: u64,
 }
 
 impl JwtToken {
+	fn is_usable(&self) -> bool {
+		let rejected_since_fetch =
+			VSS_AUTH_REJECTIONS.load(Ordering::SeqCst) != self.rejections_at_fetch;
+		let may_refresh = self.fetched_at.elapsed() >= MIN_AGE_TO_REFRESH_AFTER_REJECTION;
+		!(self.is_expired() || (rejected_since_fetch && may_refresh))
+	}
+
 	fn is_expired(&self) -> bool {
 		self.expiry
 			.and_then(|expiry| {
@@ -132,6 +160,7 @@ impl KeyDomainLnurlAuthProvider {
 	}
 
 	async fn fetch_jwt_token(&self) -> Result<JwtToken, VssHeaderProviderError> {
+		let rejections_at_fetch = VSS_AUTH_REJECTIONS.load(Ordering::SeqCst);
 		let request_error =
 			|e: reqwest::Error| VssHeaderProviderError::RequestError { error: e.to_string() };
 		let lnurl_str = self
@@ -173,13 +202,13 @@ impl KeyDomainLnurlAuthProvider {
 				});
 			},
 		};
-		parse_jwt_token(untrusted_token)
+		parse_jwt_token(untrusted_token, rejections_at_fetch)
 	}
 
 	async fn get_jwt_token(&self) -> Result<String, VssHeaderProviderError> {
 		let cached_token_str = {
 			let jwt_token = self.cached_jwt_token.read().unwrap();
-			jwt_token.as_ref().filter(|t| !t.is_expired()).map(|t| t.token_str.clone())
+			jwt_token.as_ref().filter(|t| t.is_usable()).map(|t| t.token_str.clone())
 		};
 		if let Some(token_str) = cached_token_str {
 			return Ok(token_str);
@@ -278,7 +307,9 @@ struct ExpiryClaim {
 	expiry_secs: Option<u64>,
 }
 
-fn parse_jwt_token(jwt_token: String) -> Result<JwtToken, VssHeaderProviderError> {
+fn parse_jwt_token(
+	jwt_token: String, rejections_at_fetch: u64,
+) -> Result<JwtToken, VssHeaderProviderError> {
 	let parts: Vec<&str> = jwt_token.split('.').collect();
 	let invalid = || VssHeaderProviderError::InvalidData {
 		error: format!("invalid JWT token: {}", jwt_token.escape_debug()),
@@ -292,7 +323,7 @@ fn parse_jwt_token(jwt_token: String) -> Result<JwtToken, VssHeaderProviderError
 	let claim: ExpiryClaim = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
 	let expiry =
 		claim.expiry_secs.and_then(|e| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(e)));
-	Ok(JwtToken { token_str: jwt_token, expiry })
+	Ok(JwtToken { token_str: jwt_token, expiry, fetched_at: Instant::now(), rejections_at_fetch })
 }
 
 #[cfg(test)]
@@ -509,6 +540,26 @@ mod tests {
 		let first = provider.get_headers(&[]).await.unwrap();
 		let second = provider.get_headers(&[]).await.unwrap();
 		assert_eq!(server.paths().len(), 4, "an expired JWT is fetched again");
+		assert_ne!(first.get("Authorization"), second.get("Authorization"));
+	}
+
+	// A token VSS rejected is fetched again, unless it was fetched in the last 30 s.
+	#[tokio::test]
+	async fn refetches_jwt_after_vss_rejection() {
+		let server = serve_auth(|n| token_body(jwt(4102444800 + n as u64)));
+		let provider = provider(&server);
+		let first = provider.get_headers(&[]).await.unwrap();
+
+		// A young token is kept.
+		note_vss_auth_rejection();
+		assert_eq!(provider.get_headers(&[]).await.unwrap(), first);
+		assert_eq!(server.paths().len(), 2);
+
+		// A token old enough, e.g. one cached by an earlier build, is fetched again.
+		provider.cached_jwt_token.write().unwrap().as_mut().unwrap().fetched_at =
+			Instant::now().checked_sub(MIN_AGE_TO_REFRESH_AFTER_REJECTION).unwrap();
+		let second = provider.get_headers(&[]).await.unwrap();
+		assert_eq!(server.paths().len(), 4, "a rejected JWT is fetched again");
 		assert_ne!(first.get("Authorization"), second.get("Authorization"));
 	}
 

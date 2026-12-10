@@ -13,12 +13,16 @@
 //!
 //! An entry is keyed on a hash of all of those, the auth key included, so a wallet never gets
 //! another wallet's token, also when a wallet is replaced without the process restarting. An entry
-//! is used for at most [`MAX_AGE`], far below the auth server's token lifetime, and is dropped
-//! when a build with it fails, so a token the server rejects is fetched again by the next build.
+//! is used for at most [`MAX_AGE`] of wall-clock time, device sleep included, far below the auth
+//! server's token lifetime. It is dropped when a build with it fails, and the provider itself
+//! fetches a new token after VSS rejects one (`crate::io::lnurl_auth_jwt::note_vss_auth_rejection`).
+//!
+//! An entry, with the auth key it holds, stays in memory until a later build finds it expired or
+//! the process exits; replacing the wallet does not remove the old wallet's entry.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use bitcoin::bip32::Xpriv;
 use bitcoin::hashes::{sha256, Hash, HashEngine};
@@ -35,7 +39,7 @@ pub(crate) struct CacheKey([u8; 32]);
 
 impl CacheKey {
 	pub(crate) fn new(
-		auth_xprv: &Xpriv, auth_server_url: &str, key_domain: Option<&str>,
+		auth_xprv: &Xpriv, auth_server_url: &str, key_domain: &str,
 		fixed_headers: &HashMap<String, String>,
 	) -> Self {
 		fn write_field(engine: &mut sha256::HashEngine, field: &[u8]) {
@@ -46,13 +50,7 @@ impl CacheKey {
 		write_field(&mut engine, KEY_TAG);
 		write_field(&mut engine, &auth_xprv.encode());
 		write_field(&mut engine, auth_server_url.as_bytes());
-		match key_domain {
-			None => engine.input(&[0]),
-			Some(key_domain) => {
-				engine.input(&[1]);
-				write_field(&mut engine, key_domain.as_bytes());
-			},
-		}
+		write_field(&mut engine, key_domain.as_bytes());
 		let mut headers: Vec<_> = fixed_headers.iter().collect();
 		headers.sort();
 		engine.input(&(headers.len() as u64).to_be_bytes());
@@ -66,7 +64,7 @@ impl CacheKey {
 
 struct Entry {
 	provider: Arc<dyn VssHeaderProvider>,
-	created_at: Instant,
+	created_at: SystemTime,
 }
 
 /// The providers of one process; see the module documentation.
@@ -82,19 +80,20 @@ impl VssAuthCache {
 
 	/// Returns the provider cached for `key`, or the one `create` makes, which is then cached.
 	///
-	/// Entries older than the maximum age are dropped first, so a provider, and the key it holds,
-	/// stays in memory at most that long after its last build.
+	/// Entries older than the maximum age are dropped first. An entry is never refreshed by use:
+	/// its age counts from when it was created. A clock set back makes an entry count as expired.
 	pub(crate) fn get_or_create<E>(
 		&self, key: CacheKey, create: impl FnOnce() -> Result<Arc<dyn VssHeaderProvider>, E>,
 	) -> Result<Arc<dyn VssHeaderProvider>, E> {
 		let mut entries = self.entries.lock().unwrap();
 		let max_age = self.max_age;
-		entries.retain(|_, entry| entry.created_at.elapsed() < max_age);
+		entries.retain(|_, entry| entry.created_at.elapsed().is_ok_and(|age| age < max_age));
 		if let Some(entry) = entries.get(&key) {
 			return Ok(Arc::clone(&entry.provider));
 		}
 		let provider = create()?;
-		entries.insert(key, Entry { provider: Arc::clone(&provider), created_at: Instant::now() });
+		let created_at = SystemTime::now();
+		entries.insert(key, Entry { provider: Arc::clone(&provider), created_at });
 		Ok(provider)
 	}
 
@@ -134,12 +133,7 @@ mod tests {
 	}
 
 	fn key(seed: u8) -> CacheKey {
-		CacheKey::new(
-			&xprv(seed),
-			"https://auth.example.com/auth",
-			Some("example.com"),
-			&HashMap::new(),
-		)
+		CacheKey::new(&xprv(seed), "https://auth.example.com/auth", "example.com", &HashMap::new())
 	}
 
 	fn new_provider() -> Result<Arc<dyn VssHeaderProvider>, ()> {
@@ -162,32 +156,32 @@ mod tests {
 	fn every_input_is_part_of_the_key() {
 		let url = "https://auth.example.com/auth";
 		let headers = HashMap::from([("a".to_string(), "1".to_string())]);
-		let base = CacheKey::new(&xprv(1), url, Some("example.com"), &headers);
-		assert!(base == CacheKey::new(&xprv(1), url, Some("example.com"), &headers.clone()));
-		assert!(base != CacheKey::new(&xprv(2), url, Some("example.com"), &headers));
+		let base = CacheKey::new(&xprv(1), url, "example.com", &headers);
+		assert!(base == CacheKey::new(&xprv(1), url, "example.com", &headers.clone()));
+		assert!(base != CacheKey::new(&xprv(2), url, "example.com", &headers));
 		assert!(
 			base != CacheKey::new(
 				&xprv(1),
 				"https://other.example.com/auth",
-				Some("example.com"),
+				"example.com",
 				&headers
 			)
 		);
-		assert!(base != CacheKey::new(&xprv(1), url, Some("other.com"), &headers));
-		assert!(base != CacheKey::new(&xprv(1), url, None, &headers));
+		assert!(base != CacheKey::new(&xprv(1), url, "other.com", &headers));
 		let other_headers = HashMap::from([("a".to_string(), "2".to_string())]);
-		assert!(base != CacheKey::new(&xprv(1), url, Some("example.com"), &other_headers));
-		assert!(base != CacheKey::new(&xprv(1), url, Some("example.com"), &HashMap::new()));
+		assert!(base != CacheKey::new(&xprv(1), url, "example.com", &other_headers));
+		assert!(base != CacheKey::new(&xprv(1), url, "example.com", &HashMap::new()));
 		// Field boundaries are part of the hash.
 		let split_a = HashMap::from([("ab".to_string(), "c".to_string())]);
 		let split_b = HashMap::from([("a".to_string(), "bc".to_string())]);
 		assert!(
-			CacheKey::new(&xprv(1), url, None, &split_a)
-				!= CacheKey::new(&xprv(1), url, None, &split_b)
+			CacheKey::new(&xprv(1), url, "example.com", &split_a)
+				!= CacheKey::new(&xprv(1), url, "example.com", &split_b)
 		);
-		// The same seed on another network is another key.
+		// Mainnet and testnet keys from the same seed differ (testnet, signet and regtest share
+		// version bytes, and with them a key).
 		let testnet = Xpriv::new_master(bitcoin::Network::Testnet, &[1; 32]).unwrap();
-		assert!(base != CacheKey::new(&testnet, url, Some("example.com"), &headers));
+		assert!(base != CacheKey::new(&testnet, url, "example.com", &headers));
 	}
 
 	#[test]
@@ -199,12 +193,33 @@ mod tests {
 	}
 
 	#[test]
-	fn an_old_entry_is_replaced() {
-		let cache = VssAuthCache::new(Duration::ZERO);
+	fn an_entry_expires_by_creation_time() {
+		let cache = VssAuthCache::new(Duration::from_secs(60));
 		let first = cache.get_or_create(key(1), new_provider).unwrap();
+		let age = |cache: &VssAuthCache, secs| {
+			let mut entries = cache.entries.lock().unwrap();
+			entries.get_mut(&key(1)).unwrap().created_at =
+				SystemTime::now() - Duration::from_secs(secs);
+		};
+
+		// Use does not refresh an entry.
+		age(&cache, 59);
+		assert!(same(&first, &cache.get_or_create(key(1), new_provider).unwrap()));
+		age(&cache, 61);
 		let second = cache.get_or_create(key(1), new_provider).unwrap();
 		assert!(!same(&first, &second));
 		assert_eq!(cache.entries.lock().unwrap().len(), 1);
+
+		// An entry from the future, after the clock was set back, counts as expired.
+		cache.entries.lock().unwrap().get_mut(&key(1)).unwrap().created_at =
+			SystemTime::now() + Duration::from_secs(60);
+		assert!(!same(&second, &cache.get_or_create(key(1), new_provider).unwrap()));
+
+		// Expired entries of other keys are dropped too.
+		let _ = cache.get_or_create(key(2), new_provider).unwrap();
+		age(&cache, 61);
+		let _ = cache.get_or_create(key(2), new_provider).unwrap();
+		assert!(!cache.entries.lock().unwrap().contains_key(&key(1)));
 	}
 
 	#[test]
