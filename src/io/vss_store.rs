@@ -76,7 +76,7 @@ const VSS_SCHEMA_VERSION_KEY: &str = "vss_schema_version";
 const REPLACED_WRITES_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Bounds one write attempt, the header fetch included: the VSS client times a request out after
-// 10 s, but the LNURL-auth JWT fetch has no timeout of its own.
+// 10 s, and the LNURL-auth JWT fetch makes two requests of up to 15 s each.
 const WRITE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 static STORE_FENCES: LazyLock<StoreFences> = LazyLock::new(StoreFences::default);
@@ -1696,8 +1696,9 @@ mod connection_tests {
 	// Both retry policies record auth rejections, so cached auth providers fetch a new token.
 	#[tokio::test]
 	async fn retry_policies_record_auth_rejections() {
-		use crate::io::lnurl_auth_jwt::vss_auth_rejections;
+		use crate::io::lnurl_auth_jwt::{vss_auth_rejections, VSS_AUTH_REJECTIONS_TEST_LOCK};
 
+		let _rejections = VSS_AUTH_REJECTIONS_TEST_LOCK.lock().await;
 		let before = vss_auth_rejections();
 		let attempts = AtomicUsize::new(0);
 		let res: Result<(), VssError> = retry(

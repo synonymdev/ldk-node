@@ -63,6 +63,11 @@ pub(crate) fn vss_auth_rejections() -> u64 {
 	VSS_AUTH_REJECTIONS.load(Ordering::SeqCst)
 }
 
+// Held by tests that record rejections or assert on the count, so they don't see each other's.
+#[cfg(test)]
+pub(crate) static VSS_AUTH_REJECTIONS_TEST_LOCK: tokio::sync::Mutex<()> =
+	tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone)]
 struct JwtToken {
 	token_str: String,
@@ -579,6 +584,7 @@ mod tests {
 	// A token VSS rejected is fetched again, unless it was fetched in the last 30 s.
 	#[tokio::test]
 	async fn refetches_jwt_after_vss_rejection() {
+		let _rejections = VSS_AUTH_REJECTIONS_TEST_LOCK.lock().await;
 		let server = serve_auth(|n| token_body(jwt(4102444800 + n as u64)));
 		let provider = provider(&server);
 		let first = provider.get_headers(&[]).await.unwrap();
@@ -600,6 +606,7 @@ mod tests {
 	// waits for another rejection or `MIN_AGE_TO_REFRESH_AFTER_REJECTION`.
 	#[tokio::test]
 	async fn keeps_unexpired_jwt_when_refetch_after_rejection_fails() {
+		let _rejections = VSS_AUTH_REJECTIONS_TEST_LOCK.lock().await;
 		let server = serve_auth(|n| match n {
 			0 => token_body(jwt(4102444800)),
 			_ => r#"{"status":"ERROR","reason":"down"}"#.to_string(),
@@ -616,13 +623,9 @@ mod tests {
 		assert_eq!(provider.get_headers(&[]).await.unwrap(), first);
 		assert_eq!(server.paths().len(), 4, "the refetch was tried");
 
-		// No new fetch until the back-off passed, unless another rejection arrives first.
-		if provider.cached_jwt_token.read().unwrap().as_ref().unwrap().rejections_at_fetch
-			== VSS_AUTH_REJECTIONS.load(Ordering::SeqCst)
-		{
-			assert_eq!(provider.get_headers(&[]).await.unwrap(), first);
-			assert_eq!(server.paths().len(), 4);
-		}
+		// No new fetch until the back-off passed.
+		assert_eq!(provider.get_headers(&[]).await.unwrap(), first);
+		assert_eq!(server.paths().len(), 4);
 
 		// An expired token is not kept.
 		provider.cached_jwt_token.write().unwrap().as_mut().unwrap().expiry =
