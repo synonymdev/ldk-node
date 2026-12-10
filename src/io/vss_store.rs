@@ -1693,6 +1693,36 @@ mod connection_tests {
 
 	use super::*;
 
+	// Both retry policies record auth rejections, so cached auth providers fetch a new token.
+	#[tokio::test]
+	async fn retry_policies_record_auth_rejections() {
+		use crate::io::lnurl_auth_jwt::vss_auth_rejections;
+
+		let before = vss_auth_rejections();
+		let attempts = AtomicUsize::new(0);
+		let res: Result<(), VssError> = retry(
+			|| async {
+				match attempts.fetch_add(1, Ordering::SeqCst) {
+					0 => Err(VssError::AuthError("rejected".to_string())),
+					_ => Ok(()),
+				}
+			},
+			&retry_policy(),
+		)
+		.await;
+		assert!(res.is_ok());
+		assert!(vss_auth_rejections() > before);
+
+		let before = vss_auth_rejections();
+		let res: Result<(), VssError> = retry(
+			|| async { Err(VssError::AuthError("rejected".to_string())) },
+			&no_retry_policy(),
+		)
+		.await;
+		assert!(res.is_err());
+		assert!(vss_auth_rejections() > before);
+	}
+
 	/// Serves an empty VSS store over plain HTTP and counts the connections it accepts.
 	fn serve_empty_store() -> (String, Arc<AtomicUsize>) {
 		serve_store(Duration::ZERO)
