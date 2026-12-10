@@ -612,7 +612,8 @@ impl_read_write_change_set_type!(
 // Reads the full BdkWalletChangeSet or returns default fields.
 //
 // The six keys are independent, so they are read concurrently: on a remote store each read is a
-// round trip, and reading them in sequence cost ~1.7 s per wallet (#152). Each key keeps its own
+// round trip (~285 ms on mobile, #152), and six of them in sequence made up most of a wallet's
+// load time. Each key keeps its own
 // legacy fallback. The results are evaluated in the order the sequential version read them, so a
 // missing descriptor still yields `None` before any later key's error is considered, and any
 // error other than a missing key fails the load: treating it as missing would create a new
@@ -1034,8 +1035,11 @@ mod tests {
 
 	#[test]
 	fn missing_descriptor_means_new_wallet_even_if_a_later_read_fails() {
-		let store: Arc<DynStore> =
-			Arc::new(FailingReadStore { inner: InMemoryStore::new(), key: BDK_WALLET_INDEXER_KEY });
+		let store: Arc<DynStore> = Arc::new(FailingReadStore {
+			inner: InMemoryStore::new(),
+			key: BDK_WALLET_INDEXER_KEY,
+			panic: false,
+		});
 		let logger = Arc::new(Logger::new_log_facade());
 		let account =
 			crate::config::OnchainWalletAccount::account_zero(crate::config::AddressType::Taproot);
@@ -1054,8 +1058,11 @@ mod tests {
 			BDK_WALLET_INDEXER_KEY,
 			BDK_WALLET_NETWORK_KEY,
 		] {
-			let store: Arc<DynStore> =
-				Arc::new(FailingReadStore { inner: InMemoryStore::new(), key: failing_key });
+			let store: Arc<DynStore> = Arc::new(FailingReadStore {
+				inner: InMemoryStore::new(),
+				key: failing_key,
+				panic: false,
+			});
 			let logger = Arc::new(Logger::new_log_facade());
 			let account = crate::config::OnchainWalletAccount::account_zero(
 				crate::config::AddressType::Taproot,
@@ -1064,6 +1071,21 @@ mod tests {
 			let err = read_bdk_wallet_change_set(store, logger, account).unwrap_err();
 			assert_eq!(err.kind(), std::io::ErrorKind::Other, "{}", failing_key);
 		}
+	}
+
+	#[test]
+	fn panicking_read_fails_the_load() {
+		let store: Arc<DynStore> = Arc::new(FailingReadStore {
+			inner: InMemoryStore::new(),
+			key: BDK_WALLET_INDEXER_KEY,
+			panic: true,
+		});
+		let logger = Arc::new(Logger::new_log_facade());
+		let account =
+			crate::config::OnchainWalletAccount::account_zero(crate::config::AddressType::Taproot);
+		write_required_wallet_keys(&store, &logger, account);
+		let err = read_bdk_wallet_change_set(store, logger, account).unwrap_err();
+		assert_eq!(err.kind(), std::io::ErrorKind::Other);
 	}
 
 	#[test]
@@ -1170,7 +1192,7 @@ mod tests {
 				self.runtime.spawn(async move {
 					let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
 					max_in_flight.fetch_max(now, Ordering::SeqCst);
-					tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+					tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 					in_flight.fetch_sub(1, Ordering::SeqCst);
 					let _ = tx.send(result);
 				});
@@ -1201,6 +1223,8 @@ mod tests {
 	struct FailingReadStore {
 		inner: InMemoryStore,
 		key: &'static str,
+		// Panics in the sync read instead of returning an error.
+		panic: bool,
 	}
 
 	impl FailingReadStore {
@@ -1247,6 +1271,7 @@ mod tests {
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
 		) -> Result<Vec<u8>, lightning::io::Error> {
 			match self.fail(key) {
+				Some(_) if self.panic => panic!("store read panicked"),
 				Some(e) => Err(e),
 				None => KVStoreSync::read(&self.inner, primary_namespace, secondary_namespace, key),
 			}
