@@ -536,7 +536,7 @@ impl EsploraChainSource {
 			let mut locked_node_metrics = self.node_metrics.write().unwrap();
 			locked_node_metrics.latest_fee_rate_cache_update_timestamp = unix_time_secs_opt;
 			// Not written here, to keep the store round trip off `start` and `sync_wallets`: only
-			// `status` reads this, and the next sync's metrics write stores it.
+			// `status` reads this, and the next metrics write, usually the next sync's, stores it.
 		}
 
 		Ok(())
