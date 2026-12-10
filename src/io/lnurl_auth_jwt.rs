@@ -107,6 +107,8 @@ pub(crate) struct KeyDomainLnurlAuthProvider {
 	default_headers: HashMap<String, String>,
 	client: reqwest::Client,
 	cached_jwt_token: RwLock<Option<JwtToken>>,
+	// Held while fetching a token, so concurrent requests share one LNURL-auth round trip.
+	fetch_lock: tokio::sync::Mutex<()>,
 }
 
 impl KeyDomainLnurlAuthProvider {
@@ -172,6 +174,7 @@ impl KeyDomainLnurlAuthProvider {
 			default_headers,
 			client,
 			cached_jwt_token: RwLock::new(None),
+			fetch_lock: tokio::sync::Mutex::new(()),
 		})
 	}
 
@@ -221,12 +224,18 @@ impl KeyDomainLnurlAuthProvider {
 		parse_jwt_token(untrusted_token, rejections_at_fetch)
 	}
 
+	fn usable_cached_token(&self) -> Option<String> {
+		let jwt_token = self.cached_jwt_token.read().unwrap();
+		jwt_token.as_ref().filter(|t| t.is_usable()).map(|t| t.token_str.clone())
+	}
+
 	async fn get_jwt_token(&self) -> Result<String, VssHeaderProviderError> {
-		let cached_token_str = {
-			let jwt_token = self.cached_jwt_token.read().unwrap();
-			jwt_token.as_ref().filter(|t| t.is_usable()).map(|t| t.token_str.clone())
-		};
-		if let Some(token_str) = cached_token_str {
+		if let Some(token_str) = self.usable_cached_token() {
+			return Ok(token_str);
+		}
+		let _fetching = self.fetch_lock.lock().await;
+		// Another request may have fetched or kept a token while this one waited.
+		if let Some(token_str) = self.usable_cached_token() {
 			return Ok(token_str);
 		}
 		match self.fetch_jwt_token().await {
@@ -631,6 +640,25 @@ mod tests {
 		provider.cached_jwt_token.write().unwrap().as_mut().unwrap().expiry =
 			Some(SystemTime::now());
 		assert!(provider.get_headers(&[]).await.is_err());
+	}
+
+	// Concurrent requests without a usable token share one fetch.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_requests_share_one_jwt_fetch() {
+		let server = serve_auth(|n| token_body(jwt(4102444800 + n as u64)));
+		let provider = Arc::new(provider(&server));
+		let requests: Vec<_> = (0..8)
+			.map(|_| {
+				let provider = Arc::clone(&provider);
+				tokio::spawn(async move { provider.get_headers(&[]).await.unwrap() })
+			})
+			.collect();
+		let mut headers = Vec::new();
+		for request in requests {
+			headers.push(request.await.unwrap());
+		}
+		assert!(headers.windows(2).all(|pair| pair[0] == pair[1]));
+		assert_eq!(server.paths().len(), 2, "one challenge and one callback");
 	}
 
 	#[tokio::test]
