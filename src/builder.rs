@@ -10,7 +10,7 @@ use std::convert::TryInto;
 use std::default::Default;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, Once, RwLock};
 use std::time::SystemTime;
 use std::{fmt, fs};
 
@@ -65,6 +65,9 @@ use crate::io::sqlite_store::SqliteStore;
 use crate::io::utils::{
 	read_network_graph, read_node_metrics, read_payments_async, write_node_metrics,
 };
+use crate::io::vss_auth_cache::{
+	CacheKey as VssAuthCacheKey, VssAuthCache, MAX_AGE as VSS_AUTH_CACHE_MAX_AGE,
+};
 use crate::io::vss_store::{StoreFence, VssStore};
 use crate::io::{
 	self, EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -94,6 +97,10 @@ use crate::{Node, NodeMetrics};
 const VSS_HARDENED_CHILD_INDEX: u32 = 877;
 const VSS_LNURL_AUTH_HARDENED_CHILD_INDEX: u32 = 138;
 const LSPS_HARDENED_CHILD_INDEX: u32 = 577;
+
+/// LNURL-auth providers for VSS, shared by every build in the process.
+static VSS_AUTH_CACHE: LazyLock<VssAuthCache> =
+	LazyLock::new(|| VssAuthCache::new(VSS_AUTH_CACHE_MAX_AGE));
 const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
 
 #[derive(Debug, Clone)]
@@ -799,29 +806,54 @@ impl NodeBuilder {
 				BuildError::KVStoreSetupFailed
 			})?;
 
-		let header_provider: Arc<dyn VssHeaderProvider> = match key_domain {
-			None => Arc::new(
-				LnurlAuthToJwtProvider::new(lnurl_auth_xprv, lnurl_auth_server_url, fixed_headers)
+		// Reuse the provider, and with it the JWT, of an earlier build with the same auth key and
+		// settings, so a rebuild skips the LNURL-auth round trips.
+		let cache_key = VssAuthCacheKey::new(
+			&lnurl_auth_xprv,
+			&lnurl_auth_server_url,
+			key_domain.as_deref(),
+			&fixed_headers,
+		);
+		let header_provider = VSS_AUTH_CACHE.get_or_create(cache_key, || {
+			let provider: Arc<dyn VssHeaderProvider> = match key_domain {
+				None => Arc::new(
+					LnurlAuthToJwtProvider::new(
+						lnurl_auth_xprv,
+						lnurl_auth_server_url,
+						fixed_headers,
+					)
 					.map_err(|e| {
 						log_error!(logger, "Failed to create LnurlAuthToJwtProvider: {}", e);
 						BuildError::KVStoreSetupFailed
 					})?,
-			),
-			Some(key_domain) => Arc::new(
-				KeyDomainLnurlAuthProvider::new(
-					lnurl_auth_xprv,
-					lnurl_auth_server_url,
-					key_domain,
-					fixed_headers,
-				)
-				.map_err(|e| {
-					log_error!(logger, "Failed to create LNURL-auth provider: {}", e);
-					BuildError::KVStoreSetupFailed
-				})?,
-			),
-		};
+				),
+				Some(key_domain) => Arc::new(
+					KeyDomainLnurlAuthProvider::new(
+						lnurl_auth_xprv,
+						lnurl_auth_server_url,
+						key_domain,
+						fixed_headers,
+					)
+					.map_err(|e| {
+						log_error!(logger, "Failed to create LNURL-auth provider: {}", e);
+						BuildError::KVStoreSetupFailed
+					})?,
+				),
+			};
+			Ok(provider)
+		})?;
 
-		self.build_with_vss_store_and_header_provider(vss_url, store_id, header_provider)
+		let res = self.build_with_vss_store_and_header_provider(
+			vss_url,
+			store_id,
+			Arc::clone(&header_provider),
+		);
+		if res.is_err() {
+			// The token may be what failed, e.g. if the server no longer accepts it: the next
+			// build fetches a new one.
+			VSS_AUTH_CACHE.evict(cache_key, &header_provider);
+		}
+		res
 	}
 
 	/// Builds a [`Node`] instance with a [VSS] backend and according to the options
