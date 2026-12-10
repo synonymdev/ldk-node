@@ -250,6 +250,10 @@ impl KeyDomainLnurlAuthProvider {
 				return Ok(jwt_token.token_str.clone());
 			}
 		}
+		// A fetch may also have finished between the check above and reading the generation.
+		if let Some(token_str) = self.usable_cached_token() {
+			return Ok(token_str);
+		}
 		let result = self.fetch_or_keep_jwt_token().await;
 		*last_fetch_error = result.as_ref().err().map(|e| e.to_string());
 		self.fetch_generation.fetch_add(1, Ordering::SeqCst);
