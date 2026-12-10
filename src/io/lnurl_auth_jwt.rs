@@ -107,8 +107,12 @@ pub(crate) struct KeyDomainLnurlAuthProvider {
 	default_headers: HashMap<String, String>,
 	client: reqwest::Client,
 	cached_jwt_token: RwLock<Option<JwtToken>>,
-	// Held while fetching a token, so concurrent requests share one LNURL-auth round trip.
-	fetch_lock: tokio::sync::Mutex<()>,
+	// Held while fetching a token, so concurrent requests share one LNURL-auth round trip. Holds
+	// the error of the last fetch if it left no token to use.
+	fetch_lock: tokio::sync::Mutex<Option<String>>,
+	// Counts finished fetches, so a request that waited for the lock takes the outcome of the
+	// fetch that finished meanwhile instead of fetching again.
+	fetch_generation: AtomicU64,
 }
 
 impl KeyDomainLnurlAuthProvider {
@@ -174,7 +178,8 @@ impl KeyDomainLnurlAuthProvider {
 			default_headers,
 			client,
 			cached_jwt_token: RwLock::new(None),
-			fetch_lock: tokio::sync::Mutex::new(()),
+			fetch_lock: tokio::sync::Mutex::new(None),
+			fetch_generation: AtomicU64::new(0),
 		})
 	}
 
@@ -233,11 +238,25 @@ impl KeyDomainLnurlAuthProvider {
 		if let Some(token_str) = self.usable_cached_token() {
 			return Ok(token_str);
 		}
-		let _fetching = self.fetch_lock.lock().await;
-		// Another request may have fetched or kept a token while this one waited.
-		if let Some(token_str) = self.usable_cached_token() {
-			return Ok(token_str);
+		let generation = self.fetch_generation.load(Ordering::SeqCst);
+		let mut last_fetch_error = self.fetch_lock.lock().await;
+		if self.fetch_generation.load(Ordering::SeqCst) != generation {
+			// A fetch finished while this request waited: share its outcome, also a failure or a
+			// token the local clock already counts as expired, rather than fetching again in turn.
+			if let Some(error) = last_fetch_error.as_ref() {
+				return Err(VssHeaderProviderError::RequestError { error: error.clone() });
+			}
+			if let Some(jwt_token) = self.cached_jwt_token.read().unwrap().as_ref() {
+				return Ok(jwt_token.token_str.clone());
+			}
 		}
+		let result = self.fetch_or_keep_jwt_token().await;
+		*last_fetch_error = result.as_ref().err().map(|e| e.to_string());
+		self.fetch_generation.fetch_add(1, Ordering::SeqCst);
+		result
+	}
+
+	async fn fetch_or_keep_jwt_token(&self) -> Result<String, VssHeaderProviderError> {
 		match self.fetch_jwt_token().await {
 			Ok(jwt_token) => {
 				*self.cached_jwt_token.write().unwrap() = Some(jwt_token.clone());
@@ -659,6 +678,29 @@ mod tests {
 		}
 		assert!(headers.windows(2).all(|pair| pair[0] == pair[1]));
 		assert_eq!(server.paths().len(), 2, "one challenge and one callback");
+	}
+
+	// Requests that waited for a failed fetch share its error instead of fetching in turn.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_requests_share_a_failed_jwt_fetch() {
+		let server =
+			serve_auth(|_| r#"{"status":"ERROR","reason":"Invalid signature"}"#.to_string());
+		let provider = Arc::new(provider(&server));
+		let requests: Vec<_> = (0..8)
+			.map(|_| {
+				let provider = Arc::clone(&provider);
+				tokio::spawn(async move { provider.get_headers(&[]).await })
+			})
+			.collect();
+		for request in requests {
+			assert!(request.await.unwrap().is_err());
+		}
+		let fetches = server.paths().len() / 2;
+		assert!(fetches < 8, "{fetches} fetches for 8 requests");
+
+		// A later request fetches again.
+		assert!(provider.get_headers(&[]).await.is_err());
+		assert_eq!(server.paths().len() / 2, fetches + 1);
 	}
 
 	#[tokio::test]
