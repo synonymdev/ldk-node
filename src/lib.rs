@@ -134,7 +134,9 @@ pub use error::Error as NodeError;
 use error::Error;
 pub use event::{Event, SyncType, TransactionDetails, TxInput, TxOutput};
 use event::{EventHandler, EventQueue};
-use fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use fee_estimator::{
+	ConfirmationTarget, FeeEstimator, OnchainFeeEstimator, RECENT_FEE_RATE_UPDATE,
+};
 #[cfg(feature = "uniffi")]
 use ffi::*;
 use gossip::GossipSource;
@@ -1938,9 +1940,13 @@ impl Node {
 		let sync_cman = Arc::clone(&self.channel_manager);
 		let sync_cmon = Arc::clone(&self.chain_monitor);
 		let sync_sweeper = Arc::clone(&self.output_sweeper);
+		// Right after `start`, which has just updated the fee rates, don't fetch them again.
+		let update_fee_rates = !self.fee_estimator.updated_within(RECENT_FEE_RATE_UPDATE);
 		self.runtime.block_on(async move {
 			if chain_source.is_transaction_based() {
-				chain_source.update_fee_rate_estimates().await?;
+				if update_fee_rates {
+					chain_source.update_fee_rate_estimates().await?;
+				}
 				chain_source
 					.sync_lightning_wallet(
 						Arc::clone(&sync_cman),
@@ -1952,7 +1958,9 @@ impl Node {
 					.sync_onchain_wallet(sync_wallet, Some(sync_cman), Some(sync_cmon))
 					.await?;
 			} else {
-				chain_source.update_fee_rate_estimates().await?;
+				if update_fee_rates {
+					chain_source.update_fee_rate_estimates().await?;
+				}
 				chain_source
 					.poll_and_update_listeners(
 						sync_wallet,
