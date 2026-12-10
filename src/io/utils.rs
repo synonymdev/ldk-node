@@ -609,49 +609,95 @@ impl_read_write_change_set_type!(
 	BDK_WALLET_INDEXER_KEY
 );
 
-// Reads the full BdkWalletChangeSet or returns default fields
+// Reads the full BdkWalletChangeSet or returns default fields.
+//
+// The six keys are independent, so they are read concurrently: on a remote store each read is a
+// round trip, and reading them in sequence cost ~1.7 s per wallet (#152). Each key keeps its own
+// legacy fallback. The results are evaluated in the order the sequential version read them, so a
+// missing descriptor still yields `None` before any later key's error is considered, and any
+// error other than a missing key fails the load: treating it as missing would create a new
+// wallet over the stored one.
 pub(crate) fn read_bdk_wallet_change_set(
 	kv_store: Arc<DynStore>, logger: Arc<Logger>,
 	wallet_account: crate::config::OnchainWalletAccount,
 ) -> Result<Option<BdkWalletChangeSet>, std::io::Error> {
+	let (descriptor, change_descriptor, network, local_chain, tx_graph, indexer) =
+		std::thread::scope(|scope| {
+			let descriptor = scope.spawn(|| {
+				read_bdk_wallet_descriptor(
+					Arc::clone(&kv_store),
+					Arc::clone(&logger),
+					wallet_account,
+				)
+			});
+			let change_descriptor = scope.spawn(|| {
+				read_bdk_wallet_change_descriptor(
+					Arc::clone(&kv_store),
+					Arc::clone(&logger),
+					wallet_account,
+				)
+			});
+			let network = scope.spawn(|| {
+				read_bdk_wallet_network(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)
+			});
+			let local_chain = scope.spawn(|| {
+				read_bdk_wallet_local_chain(
+					Arc::clone(&kv_store),
+					Arc::clone(&logger),
+					wallet_account,
+				)
+			});
+			let tx_graph = scope.spawn(|| {
+				read_bdk_wallet_tx_graph(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)
+			});
+			let indexer = scope.spawn(|| {
+				read_bdk_wallet_indexer(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)
+			});
+			(
+				join_read(descriptor),
+				join_read(change_descriptor),
+				join_read(network),
+				join_read(local_chain),
+				join_read(tx_graph),
+				join_read(indexer),
+			)
+		});
+
 	let mut change_set = BdkWalletChangeSet::default();
 
-	// We require a descriptor and return `None` to signal creation of a new wallet otherwise.
-	if let Some(descriptor) =
-		read_bdk_wallet_descriptor(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)?
-	{
-		change_set.descriptor = Some(descriptor);
-	} else {
-		return Ok(None);
+	// We require a descriptor, change_descriptor and network, and return `None` to signal
+	// creation of a new wallet otherwise.
+	match descriptor? {
+		Some(descriptor) => change_set.descriptor = Some(descriptor),
+		None => return Ok(None),
+	}
+	match change_descriptor? {
+		Some(change_descriptor) => change_set.change_descriptor = Some(change_descriptor),
+		None => return Ok(None),
+	}
+	match network? {
+		Some(network) => change_set.network = Some(network),
+		None => return Ok(None),
 	}
 
-	// We require a change_descriptor and return `None` to signal creation of a new wallet otherwise.
-	if let Some(change_descriptor) = read_bdk_wallet_change_descriptor(
-		Arc::clone(&kv_store),
-		Arc::clone(&logger),
-		wallet_account,
-	)? {
-		change_set.change_descriptor = Some(change_descriptor);
-	} else {
-		return Ok(None);
+	if let Some(local_chain) = local_chain? {
+		change_set.local_chain = local_chain;
 	}
-
-	// We require a network and return `None` to signal creation of a new wallet otherwise.
-	if let Some(network) =
-		read_bdk_wallet_network(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)?
-	{
-		change_set.network = Some(network);
-	} else {
-		return Ok(None);
+	if let Some(tx_graph) = tx_graph? {
+		change_set.tx_graph = tx_graph;
 	}
-
-	read_bdk_wallet_local_chain(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)?
-		.map(|local_chain| change_set.local_chain = local_chain);
-	read_bdk_wallet_tx_graph(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)?
-		.map(|tx_graph| change_set.tx_graph = tx_graph);
-	read_bdk_wallet_indexer(Arc::clone(&kv_store), Arc::clone(&logger), wallet_account)?
-		.map(|indexer| change_set.indexer = indexer);
+	if let Some(indexer) = indexer? {
+		change_set.indexer = indexer;
+	}
 	Ok(Some(change_set))
+}
+
+fn join_read<T>(
+	handle: std::thread::ScopedJoinHandle<'_, Result<Option<T>, std::io::Error>>,
+) -> Result<Option<T>, std::io::Error> {
+	handle.join().unwrap_or_else(|_| {
+		Err(std::io::Error::new(std::io::ErrorKind::Other, "BDK wallet read thread panicked"))
+	})
 }
 
 #[cfg(test)]
@@ -659,6 +705,7 @@ mod tests {
 	use std::future::Future;
 	use std::pin::Pin;
 
+	use bdk_chain::DescriptorExt;
 	use lightning::sign::KeysManager as LdkKeysManager;
 
 	use super::*;
@@ -880,5 +927,217 @@ mod tests {
 		let expected_secret = keys_manager.get_node_secret_key();
 
 		assert_eq!(derived_secret, expected_secret.secret_bytes().to_vec());
+	}
+
+	const TEST_DESCRIPTOR: &str = "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)";
+	const TEST_CHANGE_DESCRIPTOR: &str = "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/1/*)";
+
+	fn test_descriptor(s: &str) -> Descriptor<DescriptorPublicKey> {
+		s.parse().unwrap()
+	}
+
+	fn write_required_wallet_keys(
+		store: &Arc<DynStore>, logger: &Arc<Logger>, account: crate::config::OnchainWalletAccount,
+	) {
+		write_bdk_wallet_descriptor(
+			&test_descriptor(TEST_DESCRIPTOR),
+			Arc::clone(store),
+			Arc::clone(logger),
+			account,
+		)
+		.unwrap();
+		write_bdk_wallet_change_descriptor(
+			&test_descriptor(TEST_CHANGE_DESCRIPTOR),
+			Arc::clone(store),
+			Arc::clone(logger),
+			account,
+		)
+		.unwrap();
+		write_bdk_wallet_network(&Network::Regtest, Arc::clone(store), Arc::clone(logger), account)
+			.unwrap();
+	}
+
+	#[test]
+	fn wallet_change_set_reads_every_key() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let logger = Arc::new(Logger::new_log_facade());
+		let account = crate::config::OnchainWalletAccount {
+			address_type: crate::config::AddressType::Taproot,
+			account_index: 2,
+		};
+		write_required_wallet_keys(&store, &logger, account);
+		let mut indexer = BdkIndexerChangeSet::default();
+		indexer.last_revealed.insert(test_descriptor(TEST_DESCRIPTOR).descriptor_id(), 7);
+		write_bdk_wallet_indexer(&indexer, Arc::clone(&store), Arc::clone(&logger), account)
+			.unwrap();
+
+		let change_set = read_bdk_wallet_change_set(Arc::clone(&store), logger, account)
+			.unwrap()
+			.expect("stored wallet is loaded");
+		assert_eq!(change_set.descriptor, Some(test_descriptor(TEST_DESCRIPTOR)));
+		assert_eq!(change_set.change_descriptor, Some(test_descriptor(TEST_CHANGE_DESCRIPTOR)));
+		assert_eq!(change_set.network, Some(Network::Regtest));
+		assert_eq!(change_set.indexer, indexer);
+		assert_eq!(change_set.tx_graph, BdkTxGraphChangeSet::default());
+		assert_eq!(change_set.local_chain, BdkLocalChainChangeSet::default());
+	}
+
+	#[test]
+	fn wallet_change_set_reads_legacy_keys_for_the_primary_wallet() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let logger = Arc::new(Logger::new_log_facade());
+		let primary = crate::config::OnchainWalletAccount::account_zero(
+			crate::config::AddressType::NativeSegwit,
+		);
+		let (ns, key) = (BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE, BDK_WALLET_DESCRIPTOR_KEY);
+		let encode = |d: &str| ChangeSetSerWrapper(&test_descriptor(d)).encode();
+		KVStoreSync::write(&*store, ns, "", key, encode(TEST_DESCRIPTOR)).unwrap();
+		KVStoreSync::write(
+			&*store,
+			ns,
+			"",
+			BDK_WALLET_CHANGE_DESCRIPTOR_KEY,
+			encode(TEST_CHANGE_DESCRIPTOR),
+		)
+		.unwrap();
+		KVStoreSync::write(
+			&*store,
+			ns,
+			"",
+			BDK_WALLET_NETWORK_KEY,
+			ChangeSetSerWrapper(&Network::Regtest).encode(),
+		)
+		.unwrap();
+
+		let change_set =
+			read_bdk_wallet_change_set(Arc::clone(&store), Arc::clone(&logger), primary).unwrap();
+		assert_eq!(change_set.unwrap().descriptor, Some(test_descriptor(TEST_DESCRIPTOR)));
+
+		// Other accounts never read the un-namespaced keys.
+		let other =
+			crate::config::OnchainWalletAccount::account_zero(crate::config::AddressType::Taproot);
+		assert!(read_bdk_wallet_change_set(store, logger, other).unwrap().is_none());
+	}
+
+	#[test]
+	fn missing_descriptor_means_new_wallet_even_if_a_later_read_fails() {
+		let store: Arc<DynStore> =
+			Arc::new(FailingReadStore { inner: InMemoryStore::new(), key: BDK_WALLET_INDEXER_KEY });
+		let logger = Arc::new(Logger::new_log_facade());
+		let account =
+			crate::config::OnchainWalletAccount::account_zero(crate::config::AddressType::Taproot);
+		assert!(read_bdk_wallet_change_set(store, logger, account).unwrap().is_none());
+	}
+
+	#[test]
+	fn failed_optional_read_fails_the_load() {
+		// A read error must never be taken for a missing key: the wallet would be recreated
+		// with an empty indexer and reuse addresses.
+		for failing_key in [
+			BDK_WALLET_LOCAL_CHAIN_KEY,
+			BDK_WALLET_TX_GRAPH_KEY,
+			BDK_WALLET_INDEXER_KEY,
+			BDK_WALLET_NETWORK_KEY,
+		] {
+			let store: Arc<DynStore> =
+				Arc::new(FailingReadStore { inner: InMemoryStore::new(), key: failing_key });
+			let logger = Arc::new(Logger::new_log_facade());
+			let account = crate::config::OnchainWalletAccount::account_zero(
+				crate::config::AddressType::Taproot,
+			);
+			write_required_wallet_keys(&store, &logger, account);
+			let err = read_bdk_wallet_change_set(store, logger, account).unwrap_err();
+			assert_eq!(err.kind(), std::io::ErrorKind::Other, "{}", failing_key);
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn wallet_change_set_reads_from_a_blocking_task() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let logger = Arc::new(Logger::new_log_facade());
+		let account = crate::config::OnchainWalletAccount::account_zero(
+			crate::config::AddressType::NativeSegwit,
+		);
+		write_required_wallet_keys(&store, &logger, account);
+		let change_set =
+			tokio::task::spawn_blocking(move || read_bdk_wallet_change_set(store, logger, account))
+				.await
+				.unwrap()
+				.unwrap();
+		assert!(change_set.is_some());
+	}
+
+	/// Fails every read of one key, in any namespace, with an error other than `NotFound`.
+	struct FailingReadStore {
+		inner: InMemoryStore,
+		key: &'static str,
+	}
+
+	impl FailingReadStore {
+		fn fail(&self, key: &str) -> Option<lightning::io::Error> {
+			(key == self.key).then(|| {
+				lightning::io::Error::new(lightning::io::ErrorKind::Other, "store unreachable")
+			})
+		}
+	}
+
+	impl KVStore for FailingReadStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send>>
+		{
+			match self.fail(key) {
+				Some(e) => Box::pin(async move { Err(e) }),
+				None => KVStore::read(&self.inner, primary_namespace, secondary_namespace, key),
+			}
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + 'static + Send>> {
+			KVStore::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + 'static + Send>> {
+			KVStore::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send>>
+		{
+			KVStore::list(&self.inner, primary_namespace, secondary_namespace)
+		}
+	}
+
+	impl KVStoreSync for FailingReadStore {
+		fn read(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+		) -> Result<Vec<u8>, lightning::io::Error> {
+			match self.fail(key) {
+				Some(e) => Err(e),
+				None => KVStoreSync::read(&self.inner, primary_namespace, secondary_namespace, key),
+			}
+		}
+
+		fn write(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+		) -> Result<(), lightning::io::Error> {
+			KVStoreSync::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
+		}
+
+		fn remove(
+			&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+		) -> Result<(), lightning::io::Error> {
+			KVStoreSync::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
+		}
+
+		fn list(
+			&self, primary_namespace: &str, secondary_namespace: &str,
+		) -> Result<Vec<String>, lightning::io::Error> {
+			KVStoreSync::list(&self.inner, primary_namespace, secondary_namespace)
+		}
 	}
 }
