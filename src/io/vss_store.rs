@@ -39,6 +39,7 @@ use vss_client::util::retry::{
 };
 use vss_client::util::storable_builder::{EntropySource, StorableBuilder};
 
+use crate::io::lnurl_auth_jwt::note_vss_auth_rejection;
 use crate::io::utils::check_namespace_key_validity;
 use crate::logger::{LdkLogger, Logger};
 use crate::runtime::StoreRuntime;
@@ -75,7 +76,7 @@ const VSS_SCHEMA_VERSION_KEY: &str = "vss_schema_version";
 const REPLACED_WRITES_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Bounds one write attempt, the header fetch included: the VSS client times a request out after
-// 10 s, but the LNURL-auth JWT fetch has no timeout of its own.
+// 10 s, and the LNURL-auth JWT fetch makes two requests of up to 15 s each.
 const WRITE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 static STORE_FENCES: LazyLock<StoreFences> = LazyLock::new(StoreFences::default);
@@ -1037,7 +1038,17 @@ fn retry_policy() -> CustomRetryPolicy {
 		.with_max_attempts(100)
 		.with_max_total_delay(Duration::from_secs(180))
 		.with_max_jitter(Duration::from_millis(100))
-		.skip_retry_on_error(Box::new(|e: &VssError| is_permanent(e)) as _)
+		.skip_retry_on_error(Box::new(|e: &VssError| {
+			note_if_auth_rejected(e);
+			is_permanent(e)
+		}) as _)
+}
+
+// Lets cached LNURL-auth providers drop a token VSS no longer accepts before the next retry.
+fn note_if_auth_rejected(e: &VssError) {
+	if matches!(e, VssError::AuthError(..)) {
+		note_vss_auth_rejection();
+	}
 }
 
 fn is_permanent(e: &VssError) -> bool {
@@ -1054,7 +1065,10 @@ fn no_retry_policy() -> CustomRetryPolicy {
 		.with_max_attempts(1)
 		.with_max_total_delay(Duration::ZERO)
 		.with_max_jitter(Duration::ZERO)
-		.skip_retry_on_error(Box::new(|_: &VssError| true) as _)
+		.skip_retry_on_error(Box::new(|e: &VssError| {
+			note_if_auth_rejected(e);
+			true
+		}) as _)
 }
 
 async fn determine_and_write_schema_version(
@@ -1678,6 +1692,37 @@ mod connection_tests {
 	use vss_client::types::{ErrorCode, ErrorResponse, ListKeyVersionsResponse};
 
 	use super::*;
+
+	// Both retry policies record auth rejections, so cached auth providers fetch a new token.
+	#[tokio::test]
+	async fn retry_policies_record_auth_rejections() {
+		use crate::io::lnurl_auth_jwt::{vss_auth_rejections, VSS_AUTH_REJECTIONS_TEST_LOCK};
+
+		let _rejections = VSS_AUTH_REJECTIONS_TEST_LOCK.lock().await;
+		let before = vss_auth_rejections();
+		let attempts = AtomicUsize::new(0);
+		let res: Result<(), VssError> = retry(
+			|| async {
+				match attempts.fetch_add(1, Ordering::SeqCst) {
+					0 => Err(VssError::AuthError("rejected".to_string())),
+					_ => Ok(()),
+				}
+			},
+			&retry_policy(),
+		)
+		.await;
+		assert!(res.is_ok());
+		assert!(vss_auth_rejections() > before);
+
+		let before = vss_auth_rejections();
+		let res: Result<(), VssError> = retry(
+			|| async { Err(VssError::AuthError("rejected".to_string())) },
+			&no_retry_policy(),
+		)
+		.await;
+		assert!(res.is_err());
+		assert!(vss_auth_rejections() > before);
+	}
 
 	/// Serves an empty VSS store over plain HTTP and counts the connections it accepts.
 	fn serve_empty_store() -> (String, Arc<AtomicUsize>) {
