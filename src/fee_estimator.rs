@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::time::{Duration, SystemTime};
 
 use bitcoin::FeeRate;
 use lightning::chain::chaininterface::{
@@ -34,14 +35,19 @@ impl From<LdkConfirmationTarget> for ConfirmationTarget {
 	}
 }
 
+/// Fee rates fetched this recently are not fetched again by [`crate::Node::sync_wallets`].
+pub(crate) const RECENT_FEE_RATE_UPDATE: Duration = Duration::from_secs(10);
+
 pub(crate) struct OnchainFeeEstimator {
 	fee_rate_cache: RwLock<HashMap<ConfirmationTarget, FeeRate>>,
+	// Wall-clock time, so that time the device spent asleep counts.
+	last_update: RwLock<Option<SystemTime>>,
 }
 
 impl OnchainFeeEstimator {
 	pub(crate) fn new() -> Self {
 		let fee_rate_cache = RwLock::new(HashMap::new());
-		Self { fee_rate_cache }
+		Self { fee_rate_cache, last_update: RwLock::new(None) }
 	}
 
 	// Updates the fee rate cache and returns if the new values changed.
@@ -49,12 +55,21 @@ impl OnchainFeeEstimator {
 		&self, fee_rate_cache_update: HashMap<ConfirmationTarget, FeeRate>,
 	) -> bool {
 		let mut locked_fee_rate_cache = self.fee_rate_cache.write().unwrap();
-		if fee_rate_cache_update != *locked_fee_rate_cache {
+		let changed = fee_rate_cache_update != *locked_fee_rate_cache;
+		if changed {
 			*locked_fee_rate_cache = fee_rate_cache_update;
-			true
-		} else {
-			false
 		}
+		*self.last_update.write().unwrap() = Some(SystemTime::now());
+		changed
+	}
+
+	/// Returns whether the cache was set from the chain source within `max_age`. A clock set back
+	/// since then counts as not recent.
+	pub(crate) fn updated_within(&self, max_age: Duration) -> bool {
+		self.last_update
+			.read()
+			.unwrap()
+			.is_some_and(|at| at.elapsed().is_ok_and(|age| age < max_age))
 	}
 }
 
@@ -162,5 +177,33 @@ pub(crate) fn apply_post_estimation_adjustments(
 			FeeRate::from_sat_per_kwu(slightly_bump)
 		},
 		_ => estimated_rate,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn updated_within_tracks_the_last_cache_update() {
+		let estimator = OnchainFeeEstimator::new();
+		assert!(!estimator.updated_within(RECENT_FEE_RATE_UPDATE));
+
+		let rates =
+			HashMap::from([(ConfirmationTarget::OnchainPayment, FeeRate::from_sat_per_kwu(2500))]);
+		estimator.set_fee_rate_cache(rates.clone());
+		assert!(estimator.updated_within(RECENT_FEE_RATE_UPDATE));
+		assert!(!estimator.updated_within(Duration::ZERO));
+
+		// Time asleep counts, and so does a clock set back.
+		*estimator.last_update.write().unwrap() = Some(SystemTime::now() - RECENT_FEE_RATE_UPDATE);
+		assert!(!estimator.updated_within(RECENT_FEE_RATE_UPDATE));
+		*estimator.last_update.write().unwrap() = Some(SystemTime::now() + Duration::from_secs(60));
+		assert!(!estimator.updated_within(RECENT_FEE_RATE_UPDATE));
+
+		// An update with unchanged rates still counts as fresh.
+		*estimator.last_update.write().unwrap() = None;
+		assert!(!estimator.set_fee_rate_cache(rates));
+		assert!(estimator.updated_within(RECENT_FEE_RATE_UPDATE));
 	}
 }
