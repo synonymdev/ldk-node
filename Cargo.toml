@@ -4,7 +4,7 @@ exclude = ["bindings/uniffi-bindgen"]
 
 [package]
 name = "ldk-node"
-version = "0.7.0-rc.92"
+version = "0.7.0-rc.94"
 authors = ["Elias Rohrer <dev@tnull.de>"]
 homepage = "https://lightningdevkit.org/"
 license = "MIT OR Apache-2.0"
@@ -33,16 +33,16 @@ panic = 'unwind'    # UniFFI turns a panic into an error instead of aborting the
 default = []
 
 [dependencies]
-lightning = { version = "0.2.8", features = ["std"] }
-lightning-types = { version = "0.3.0" }
-lightning-invoice = { version = "0.34.2", features = ["std"] }
+lightning = { version = "0.2.9", features = ["std"] }
+lightning-types = { version = "0.3.9" }
+lightning-invoice = { version = "0.34.9", features = ["std"] }
 lightning-net-tokio = { version = "0.2.0" }
 lightning-persister = { version = "0.2.8", features = ["tokio"] }
 lightning-background-processor = { version = "0.2.0" }
 lightning-rapid-gossip-sync = { version = "0.2.0" }
 lightning-block-sync = { version = "0.2.0", features = ["rest-client", "rpc-client", "tokio"] }
 lightning-transaction-sync = { version = "0.2.8", features = ["esplora-async-https", "time", "electrum-rustls-ring"] }
-lightning-liquidity = { version = "0.2.8", features = ["std"] }
+lightning-liquidity = { version = "0.2.9", features = ["std"] }
 lightning-macros = { version = "0.2.0" }
 
 bdk_chain = { version = "0.23.0", default-features = false, features = ["std"] }

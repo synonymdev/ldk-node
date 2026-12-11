@@ -1,7 +1,8 @@
-# 0.7.0-rc.92 (Synonym Fork)
+# 0.7.0-rc.94 (Synonym Fork)
 
 ## Bug Fixes
 
+- Bump `lightning` and `lightning-liquidity` to 0.2.9, `lightning-types` to 0.3.9 and `lightning-invoice` to 0.34.9.
 - A fee rate update no longer waits on writing the node metrics to the store, which saves a store round trip in `start` and in `sync_wallets`. The update time is kept in memory and stored with the next metrics write, usually the next sync's; a node stopped before then shows the previous time in `status` after a restart. `sync_wallets` also no longer fetches fee rates that were fetched less than 10 s before, such as by `start` just before it. `start` still waits for the first fee rate update.
 - Building a node on a VSS store with LNURL-auth and a key domain reuses the auth token of an earlier build in the same process with the same auth key, auth server, key domain and headers, instead of repeating the LNURL-auth round trips, which saves about 1 s per build and app resume. A token is reused for at most an hour of wall-clock time, and a build that fails drops it. After VSS rejects a request's authorization, the key-domain provider fetches a new token for its next request, unless its token is less than 30 s old, so a running node no longer retries a rejected token until the 180 s retry budget runs out.
 - Building reads the six stored keys of each on-chain wallet concurrently instead of one after another, which saves about 1.3–1.5 s per wallet on a VSS store. A read error other than a missing key still fails the build.
