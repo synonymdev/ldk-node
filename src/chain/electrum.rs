@@ -2432,6 +2432,34 @@ mod tests {
 	}
 
 	#[test]
+	fn shutdown_waits_for_a_connect_attempt_past_its_deadline() {
+		let policy = ConnectPolicy {
+			attempts: 1,
+			backoff: Duration::ZERO,
+			total_timeout: Duration::from_millis(20),
+			native_work: Arc::default(),
+			threads: test_connect_threads(),
+		};
+		let (release, held) = mpsc::channel();
+		let held = Mutex::new(held);
+		let result = connect_with_retries(
+			"test server",
+			&policy,
+			&Logger::new_log_facade(),
+			electrum_connect_retryable,
+			Arc::new(move || {
+				held.lock().unwrap().recv_timeout(AMPLE).unwrap();
+				Ok(())
+			}),
+		);
+		assert!(matches!(result, Err(ConnectFailure::DeadlineExceeded)));
+		policy.native_work.close();
+		assert_eq!(policy.native_work.wait(Duration::ZERO), Err(ShutdownError::TimedOut));
+		release.send(()).unwrap();
+		assert_eq!(policy.native_work.wait(AMPLE), Ok(()));
+	}
+
+	#[test]
 	fn initial_connect_attempts_share_one_deadline() {
 		let total_timeout = Duration::from_millis(300);
 
