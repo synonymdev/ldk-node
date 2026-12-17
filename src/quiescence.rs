@@ -3,6 +3,8 @@
 //! Native operation accounting. Completion belongs to the original owner, not its waiter.
 
 use lightning::io;
+#[cfg(test)]
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -120,7 +122,8 @@ impl Drop for WorkPermit {
 /// liquidity handles. Keep this owner across timeouts: waiting again never recreates the node
 /// or replays a storage operation. A successful wait proves drainage only for this owner;
 /// it is not a backup, a remote migration receipt, or permission to construct another writer.
-/// Dropping this owner without success does not prove drainage.
+/// Dropping this owner without success does not prove drainage. If abandoned, the local
+/// live mark is released only once the last store writer and its work are gone.
 pub struct NodeShutdown {
 	node: Box<crate::Node>,
 	phase: ShutdownPhase,
@@ -151,13 +154,22 @@ impl NodeShutdown {
 		node.connection_manager.close_admission();
 		node.chain_source.begin_shutdown();
 		let _ = node.stop_sender.send(());
-		node.peer_manager.disconnect_all_peers();
-		Self {
+		let mut owner = Self {
 			node: Box::new(node),
 			phase: ShutdownPhase::Background,
 			failure,
 			#[cfg(test)]
 			after_background_disconnect: None,
+		};
+		owner.disconnect_peers();
+		owner
+	}
+
+	fn disconnect_peers(&mut self) {
+		// A custom logger can panic while the peer lock is held. Keep the original
+		// owner and continue cleanup without calling the same logger to report it.
+		if crate::try_disconnect_peers(&self.node.peer_manager).is_err() {
+			self.failure.get_or_insert(ShutdownError::TaskFailed);
 		}
 	}
 
@@ -185,7 +197,7 @@ impl NodeShutdown {
 				ShutdownPhase::Background => {
 					// An already admitted handshake may finish after the first disconnect.
 					// Keep disconnecting only those original peers while their tasks drain.
-					self.node.peer_manager.disconnect_all_peers();
+					self.disconnect_peers();
 					#[cfg(test)]
 					if let Some(after_disconnect) = self.after_background_disconnect.take() {
 						after_disconnect();
@@ -223,7 +235,7 @@ impl NodeShutdown {
 			}
 			self.phase = match self.phase {
 				ShutdownPhase::Background => {
-					self.node.peer_manager.disconnect_all_peers();
+					self.disconnect_peers();
 					ShutdownPhase::NativeChain
 				},
 				ShutdownPhase::NativeChain => ShutdownPhase::NativePeers,
@@ -252,6 +264,25 @@ impl NodeShutdown {
 			};
 		}
 	}
+}
+
+// Even caught panics trigger UniFFI's process-wide node shutdown. Run a deliberate
+// panic in its own test process without changing the production hook.
+#[cfg(test)]
+pub(crate) fn ran_in_panic_child() -> bool {
+	const CHILD: &str = "LDK_NODE_PANIC_TEST_CHILD";
+	let thread = std::thread::current();
+	let name = thread.name().expect("named test thread");
+	if std::env::var(CHILD).as_deref() == Ok(name) {
+		return false;
+	}
+	let status = Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", name, "--nocapture"])
+		.env(CHILD, name)
+		.status()
+		.unwrap();
+	assert!(status.success(), "panic test {name} failed in child process");
+	true
 }
 
 #[cfg(test)]

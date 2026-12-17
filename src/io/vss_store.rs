@@ -197,6 +197,11 @@ pub(crate) struct StoreFence {
 }
 
 impl StoreFence {
+	#[cfg(test)]
+	pub(crate) fn try_replace(&self, timeout: Duration) -> io::Result<u64> {
+		STORE_FENCES.start_generation(&self.store, timeout)
+	}
+
 	/// Marks the store as used by a running node, so that building another store for the same VSS
 	/// store waits until [`Self::clear_live`]. Returns `false` if the store has been replaced, as
 	/// its writes are then dropped and its node must not run.
@@ -655,6 +660,15 @@ struct VssStoreInner {
 	// Per-key locks that ensures that we don't have concurrent writes to the same namespace/key.
 	// The lock also encapsulates the latest written version per key.
 	locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
+}
+
+impl Drop for VssStoreInner {
+	fn drop(&mut self) {
+		// An abandoned consuming shutdown never reaches its explicit fence release.
+		// Queued operations retain this inner store, and the generation check prevents
+		// an old owner from clearing a replacement node's mark.
+		self.fence.clear_live();
+	}
 }
 
 impl VssStoreInner {

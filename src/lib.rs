@@ -265,9 +265,12 @@ fn handle_background_processor_failure(
 
 /// Disconnects all peers. This takes channel locks an earlier panic may have poisoned, and the
 /// rest of a shutdown has to happen regardless.
+fn try_disconnect_peers(peer_manager: &PeerManager) -> std::thread::Result<()> {
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| peer_manager.disconnect_all_peers()))
+}
+
 fn disconnect_peers(peer_manager: &PeerManager, logger: &Arc<Logger>) {
-	let disconnect = std::panic::AssertUnwindSafe(|| peer_manager.disconnect_all_peers());
-	match std::panic::catch_unwind(disconnect) {
+	match try_disconnect_peers(peer_manager) {
 		Ok(()) => log_debug!(logger, "Disconnected all network peers."),
 		Err(_) => log_error!(logger, "Failed to disconnect all network peers."),
 	}
@@ -2557,7 +2560,10 @@ impl Node {
 
 impl Drop for Node {
 	fn drop(&mut self) {
-		let _ = self.stop();
+		// Once consumed, ordinary stop must not clear the live mark ahead of detached work.
+		if !self.strict_shutdown.load(Ordering::Acquire) {
+			let _ = self.stop();
+		}
 	}
 }
 

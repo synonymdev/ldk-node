@@ -3,6 +3,7 @@ use super::*;
 use crate::bitcoin::Network;
 use crate::builder::NodeBuilder;
 use crate::config::Config;
+use crate::logger::{LogRecord, LogWriter};
 use prost::Message;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -18,14 +19,14 @@ struct Fixture {
 	writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-fn request(socket: &mut TcpStream) -> (String, Vec<u8>) {
+fn request(socket: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
 	// Accepted sockets inherit nonblocking mode on some platforms.
 	socket.set_nonblocking(false).unwrap();
 	socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 	let mut header = Vec::new();
 	while !header.ends_with(b"\r\n\r\n") {
 		let mut byte = [0];
-		socket.read_exact(&mut byte).unwrap();
+		socket.read_exact(&mut byte)?;
 		header.push(byte[0]);
 		assert!(header.len() < 16384);
 	}
@@ -40,8 +41,8 @@ fn request(socket: &mut TcpStream) -> (String, Vec<u8>) {
 		})
 		.unwrap_or(0);
 	let mut body = vec![0; length];
-	socket.read_exact(&mut body).unwrap();
-	(path, body)
+	socket.read_exact(&mut body)?;
+	Ok((path, body))
 }
 
 impl Fixture {
@@ -64,7 +65,19 @@ impl Fixture {
 					},
 					Err(e) => panic!("loopback accept failed: {e}"),
 				};
-				let (path, body) = request(&mut socket);
+				let (path, body) = match request(&mut socket) {
+					Ok(request) => request,
+					// Dropping a node can close a socket before it has sent a full request.
+					Err(e)
+						if matches!(
+							e.kind(),
+							std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+						) =>
+					{
+						continue
+					},
+					Err(e) => panic!("loopback read failed: {e}"),
+				};
 				let mut status = "200 OK";
 				let response = match path.as_str() {
 					"/getObject" => {
@@ -124,13 +137,12 @@ impl Fixture {
 						Vec::new()
 					},
 				};
-				write!(
+				let _ = write!(
 					socket,
 					"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
 					response.len()
 				)
-				.unwrap();
-				let _ = socket.write_all(&response);
+				.and_then(|_| socket.write_all(&response));
 			}
 		});
 		Self { url, stop, server: Some(server), writes }
@@ -143,6 +155,13 @@ impl Fixture {
 	fn node_with_listener(
 		&self, seed: u8, address: Option<lightning::ln::msgs::SocketAddress>,
 	) -> crate::Node {
+		self.build_node(seed, address, None)
+	}
+
+	fn build_node(
+		&self, seed: u8, address: Option<lightning::ln::msgs::SocketAddress>,
+		logger: Option<Arc<dyn LogWriter>>,
+	) -> crate::Node {
 		let path = std::env::temp_dir().join(format!("ldk-quiescence-{}", rand::random::<u64>()));
 		let config = Config {
 			network: Network::Regtest,
@@ -154,7 +173,11 @@ impl Fixture {
 		if let Some(address) = address {
 			builder.set_listening_addresses(vec![address]).unwrap();
 		}
-		builder.set_log_facade_logger();
+		if let Some(logger) = logger {
+			builder.set_custom_logger(logger);
+		} else {
+			builder.set_log_facade_logger();
+		}
 		builder.set_chain_source_esplora(self.url.clone(), None);
 		builder
 			.build_with_vss_store_and_header_provider(
@@ -216,6 +239,72 @@ fn consumed_node_refuses_retained_children_then_finishes_original_store() {
 }
 
 #[test]
+fn abandoned_shutdown_releases_only_after_the_last_writer_drops() {
+	for wait_first in [false, true] {
+		let fixture = Fixture::new();
+		let node = fixture.node();
+		node.start().unwrap();
+		let store = node.shutdown_store.as_ref().unwrap().clone();
+		let fence = store.fence();
+		let (release, held) = tokio::sync::oneshot::channel();
+		node.runtime.spawn_background_task(async move {
+			let _ = held.await;
+		});
+		let mut owner = shutdown(node);
+		if wait_first {
+			assert_eq!(owner.wait(Duration::from_millis(20)), Err(ShutdownError::TimedOut));
+		}
+		assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+		release.send(()).unwrap();
+		drop(owner);
+		// A detached writer can outlive the shutdown owner.
+		assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+		drop(store);
+		fence.try_replace(Duration::from_secs(5)).expect("abandoned store remained live");
+		let replacement = fixture.node();
+		replacement.start().unwrap();
+		replacement.stop().unwrap();
+	}
+}
+
+struct PanicOnDisconnect(AtomicBool);
+
+impl LogWriter for PanicOnDisconnect {
+	fn log(&self, record: LogRecord) {
+		if record.args.to_string().contains("client request to disconnect all peers")
+			&& !self.0.swap(true, Ordering::AcqRel)
+		{
+			panic!("controlled disconnect panic");
+		}
+	}
+}
+
+#[test]
+fn disconnect_panic_retains_owner_and_fails_repeated_waits() {
+	if ran_in_panic_child() {
+		return;
+	}
+	let fixture = Fixture::new();
+	let peer_fixture = Fixture::new();
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let port = listener.local_addr().unwrap().port();
+	drop(listener);
+	let address = lightning::ln::msgs::SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port };
+	let peer = peer_fixture.node_with_listener(43, Some(address.clone()));
+	peer.start().unwrap();
+	let logger = Arc::new(PanicOnDisconnect(AtomicBool::new(false)));
+	let node = fixture.build_node(42, None, Some(logger.clone()));
+	node.start().unwrap();
+	node.connect(peer.node_id(), address, false).unwrap();
+	let mut owner = shutdown(node);
+	assert!(logger.0.load(Ordering::Acquire));
+	// A panic before disconnect_socket leaves the other end responsible for closing.
+	let _ = peer.stop();
+	assert_eq!(owner.wait(Duration::from_secs(10)), Err(ShutdownError::TaskFailed));
+	assert_eq!(owner.wait(Duration::ZERO), Err(ShutdownError::TaskFailed));
+}
+
+#[test]
 fn running_node_finishes_final_persistence_before_closing_vss() {
 	let fixture = Fixture::new();
 	let node = fixture.node();
@@ -270,6 +359,9 @@ fn retained_owner_waits_for_background_then_processor_without_replay() {
 
 #[test]
 fn persistence_panic_and_cancelled_background_failures_remain_on_original_owner() {
+	if ran_in_panic_child() {
+		return;
+	}
 	for failure in [ShutdownError::PersistenceFailed, ShutdownError::TaskFailed] {
 		let fixture = Fixture::new();
 		let node = fixture.node();
@@ -300,6 +392,9 @@ fn persistence_panic_and_cancelled_background_failures_remain_on_original_owner(
 
 #[test]
 fn peer_event_worker_clone_is_retained_and_panic_is_sticky() {
+	if ran_in_panic_child() {
+		return;
+	}
 	for panic in [false, true] {
 		let fixture = Fixture::new();
 		let node = fixture.node();
