@@ -125,6 +125,12 @@ shutdown. Retain the handle and application lifecycle fence until successful com
 event waiter must actually finish or release its native future; language-level cancellation alone
 may not do so.
 
+If you abandon the last shutdown handle while it alone owns a running node before shutdown
+starts, including after `PendingHandles` for a child, the VSS store stays locked in this
+process. A local stop cannot rule out a remote write arriving late. Release the child and retry
+on the same handle. Dropping a preparation while a separate node alias remains leaves that
+alias in control.
+
 The result concerns this node's work, not independent nodes, processes or storage writers. It
 supplies neither a complete-wallet backup nor a server migration receipt. Applications still
 need ownership fencing across every original domain and compatible server enforcement before

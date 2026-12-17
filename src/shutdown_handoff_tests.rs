@@ -86,6 +86,9 @@ fn handoff_reuses_original_after_timeout_and_rejects_concurrent_waiter() {
 
 #[test]
 fn handoff_keeps_original_native_failures_sticky() {
+	if crate::quiescence::ran_in_panic_child() {
+		return;
+	}
 	for failure in [ShutdownHandleError::PersistenceFailed, ShutdownHandleError::TaskFailed] {
 		let fixture = Fixture::new();
 		let node = Arc::new(fixture.node());
@@ -109,6 +112,9 @@ fn handoff_keeps_original_native_failures_sticky() {
 
 #[test]
 fn handoff_retains_real_original_work_when_entry_or_wait_panics() {
+	if crate::quiescence::ran_in_panic_child() {
+		return;
+	}
 	for entry_panic in [true, false] {
 		let fixture = Fixture::new();
 		let node = Arc::new(fixture.node());
@@ -175,9 +181,50 @@ fn handoff_unsupported_preparation_leaves_original_usable() {
 }
 
 #[test]
+fn handoff_abandoned_before_entry_keeps_a_running_store_fenced() {
+	for pending_child in [false, true] {
+		let fixture = Fixture::new();
+		let node = Arc::new(fixture.node());
+		node.start().unwrap();
+		let fence = node.vss_store_fence.clone().unwrap();
+		let child = pending_child.then(|| node.onchain_payment());
+		let owner = node.prepare_shutdown().unwrap();
+		if pending_child {
+			assert_eq!(owner.wait(0), Err(ShutdownHandleError::PendingHandles));
+		}
+		drop(owner);
+		assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+		drop(child);
+		// Even after the child disappears, no caller obtained a drain result.
+		assert_eq!(
+			fence.try_replace(Duration::from_millis(20)).unwrap_err().kind(),
+			io::ErrorKind::TimedOut
+		);
+		assert!(fence.is_current());
+		assert!(!fence.mark_live(), "abandoned store must not be reusable");
+	}
+}
+
+#[test]
+fn handoff_abandonment_does_not_fence_an_idle_store() {
+	for stopped in [false, true] {
+		let fixture = Fixture::new();
+		let node = Arc::new(fixture.node());
+		if stopped {
+			node.start().unwrap();
+			node.stop().unwrap();
+		}
+		let fence = node.vss_store_fence.clone().unwrap();
+		drop(node.prepare_shutdown().unwrap());
+		fence.try_replace(Duration::ZERO).unwrap();
+	}
+}
+
+#[test]
 fn handoff_dropped_preparation_does_not_close_original_admission() {
 	let fixture = Fixture::new();
 	let node = Arc::new(fixture.node());
+	node.start().unwrap();
 	let owner = node.clone().prepare_shutdown().unwrap();
 	let weak = Arc::downgrade(&owner);
 	drop(owner);
@@ -186,4 +233,7 @@ fn handoff_dropped_preparation_does_not_close_original_admission() {
 	node.onchain_payment().new_address().unwrap();
 	let replacement = node.prepare_shutdown().unwrap();
 	assert_eq!(replacement.wait(5000), Ok(()));
+	let reopened = fixture.node();
+	reopened.start().unwrap();
+	reopened.stop().unwrap();
 }

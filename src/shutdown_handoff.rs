@@ -59,7 +59,10 @@ impl From<ShutdownError> for ShutdownHandleError {
 /// sends until they finish; never discard them to obtain a shutdown result. Different foreign
 /// wrappers returned by preparation share this same native owner.
 ///
-/// Dropping this handle is not a drain receipt. Success covers only this original node, not
+/// If the last handle owns a running node and is dropped before shutdown begins, its
+/// VSS store stays fenced for the life of the process. Keep the handle across pending
+/// children and timeouts. Dropping it while a separate Node alias exists leaves that
+/// node in control. Success covers only this original node, not
 /// another writer, a complete backup, remote migration, or permission to start a replacement.
 pub struct NodeShutdownHandle {
 	// None exists only while a locked transition owns the original value. A panic poisons
@@ -71,6 +74,27 @@ enum HandoffState {
 	Shared(Arc<Node>),
 	Exclusive(Box<Node>),
 	Draining(NodeShutdown),
+}
+
+impl Drop for NodeShutdownHandle {
+	fn drop(&mut self) {
+		let state = self.state.get_mut().unwrap_or_else(|poison| poison.into_inner());
+		// Atomically take the last Arc. A surviving Node alias still owns the normal
+		// lifecycle and must be able to stop, restart or prepare another handle.
+		let node = match state.take() {
+			Some(HandoffState::Shared(shared)) => match Arc::into_inner(shared) {
+				Some(node) => Box::new(node),
+				None => return,
+			},
+			Some(HandoffState::Exclusive(node)) => node,
+			// After entry the consuming owner already controls cleanup.
+			Some(HandoffState::Draining(_)) | None => return,
+		};
+		if let Some(fence) = &node.vss_store_fence {
+			fence.abandon_live();
+		}
+		// Node::drop still stops the runtime. It cannot release an abandoned generation.
+	}
 }
 
 impl Node {
@@ -164,6 +188,9 @@ mod tests {
 
 	#[test]
 	fn poisoned_handoff_never_certifies_completion() {
+		if crate::quiescence::ran_in_panic_child() {
+			return;
+		}
 		let owner = Arc::new(NodeShutdownHandle { state: Mutex::new(None) });
 		let waiting = owner.clone();
 		assert!(std::thread::spawn(move || {
