@@ -238,22 +238,52 @@ async fn settle_closed_channel_balances(
 		return;
 	}
 
-	let sweeps = exponential_backoff_poll(|| {
+	// A later broadcast can be a same-fee replacement that Bitcoin Core rejects. Confirm
+	// the transaction that actually spent each channel output, not the last attempted txid.
+	let needs_block = exponential_backoff_poll(|| {
+		// SpendableOutputs can arrive after the sync that matured the output. Drive the
+		// sweeper here instead of relying on its 30-second background timer.
+		node.sync_wallets().expect("sync matured channel outputs");
+		let balances = node.list_balances();
+		let mut needs_block = false;
+		for channel in &channels {
+			let pending =
+				balances.pending_balances_from_channel_closures.iter().find_map(|b| match b {
+					PendingSweepBalance::BroadcastAwaitingConfirmation {
+						channel_id: Some(id),
+						..
+					} if id == channel => Some(true),
+					PendingSweepBalance::AwaitingThresholdConfirmations {
+						channel_id: Some(id),
+						..
+					} if id == channel => Some(false),
+					_ => None,
+				})?;
+			needs_block |= pending;
+		}
+		Some(needs_block)
+	})
+	.await;
+	if needs_block {
+		exponential_backoff_poll(|| {
+			(!bitcoind.get_raw_mempool().unwrap().0.is_empty()).then_some(())
+		})
+		.await;
+		generate_blocks_and_wait(bitcoind, electrs, 1).await;
+	}
+	let confirmed = exponential_backoff_poll(|| {
+		node.sync_wallets().expect("sync confirmed sweep transactions");
 		let balances = node.list_balances();
 		channels
 			.iter()
 			.map(|channel| {
 				balances.pending_balances_from_channel_closures.iter().find_map(|balance| {
 					match balance {
-						PendingSweepBalance::BroadcastAwaitingConfirmation {
+						PendingSweepBalance::AwaitingThresholdConfirmations {
 							channel_id: Some(id),
 							latest_spending_txid,
 							..
-						} if id == channel => Some(Some(*latest_spending_txid)),
-						PendingSweepBalance::AwaitingThresholdConfirmations {
-							channel_id: Some(id),
-							..
-						} if id == channel => Some(None),
+						} if id == channel => Some(*latest_spending_txid),
 						_ => None,
 					}
 				})
@@ -261,19 +291,8 @@ async fn settle_closed_channel_balances(
 			.collect::<Option<Vec<_>>>()
 	})
 	.await;
-	for txid in sweeps.iter().flatten() {
-		wait_for_tx(electrs, *txid).await;
-	}
-	if sweeps.iter().any(Option::is_some) {
-		generate_blocks_and_wait(bitcoind, electrs, 1).await;
-		node.sync_wallets().unwrap();
-	}
-	let balances = node.list_balances();
-	for channel in channels {
-		assert!(balances.pending_balances_from_channel_closures.iter().any(|balance| matches!(
-			balance,
-			PendingSweepBalance::AwaitingThresholdConfirmations { channel_id: Some(id), .. } if *id == channel
-		)), "Sweep must be confirmed before the final reorganization");
+	for txid in confirmed {
+		wait_for_tx(electrs, txid).await;
 	}
 }
 
