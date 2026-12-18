@@ -14,6 +14,7 @@ use std::time::Duration;
 use bitcoin::secp256k1::PublicKey;
 use lightning::ln::msgs::SocketAddress;
 
+use crate::gossip::GossipSource;
 use crate::logger::{log_error, log_info, LdkLogger};
 use crate::quiescence::{ShutdownError, WorkPermit, WorkTracker};
 use crate::types::PeerManager;
@@ -26,6 +27,7 @@ where
 	pending_connections:
 		Mutex<HashMap<PublicKey, Vec<tokio::sync::oneshot::Sender<Result<(), Error>>>>>,
 	peer_manager: Arc<PeerManager>,
+	gossip_source: Arc<GossipSource>,
 	logger: L,
 	native_work: Arc<WorkTracker>,
 }
@@ -34,11 +36,14 @@ impl<L: Deref + Clone + Sync + Send> ConnectionManager<L>
 where
 	L::Target: LdkLogger,
 {
-	pub(crate) fn new(peer_manager: Arc<PeerManager>, logger: L) -> Self {
+	pub(crate) fn new(
+		peer_manager: Arc<PeerManager>, gossip_source: Arc<GossipSource>, logger: L,
+	) -> Self {
 		let pending_connections = Mutex::new(HashMap::new());
 		Self {
 			pending_connections,
 			peer_manager,
+			gossip_source,
 			logger,
 			native_work: Arc::new(WorkTracker::default()),
 		}
@@ -56,6 +61,7 @@ where
 		let permit = self.native_work.admit().map_err(|_| Error::NotRunning)?;
 		Ok(TrackedPeerManager {
 			inner: Arc::clone(&self.peer_manager),
+			_gossip_source: Arc::clone(&self.gossip_source),
 			lease: Arc::new(PeerTaskLease(Some(permit))),
 		})
 	}
@@ -178,6 +184,8 @@ where
 #[derive(Clone)]
 pub(crate) struct TrackedPeerManager {
 	inner: Arc<PeerManager>,
+	// Even a detached read worker must retain the verifier until its last callback.
+	_gossip_source: Arc<GossipSource>,
 	lease: Arc<PeerTaskLease>,
 }
 

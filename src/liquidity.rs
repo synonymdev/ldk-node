@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use bitcoin::hashes::{sha256, Hash};
@@ -293,7 +293,7 @@ where
 			lsps2_service: self.lsps2_service,
 			wallet: self.wallet,
 			channel_manager: self.channel_manager,
-			peer_manager: RwLock::new(None),
+			peer_manager: RwLock::new(Weak::new()),
 			keys_manager: self.keys_manager,
 			liquidity_manager,
 			config: self.config,
@@ -311,7 +311,8 @@ where
 	lsps2_service: Option<LSPS2Service>,
 	wallet: Arc<Wallet>,
 	channel_manager: Arc<ChannelManager>,
-	peer_manager: RwLock<Option<Arc<PeerManager>>>,
+	// The peer manager owns this source through its custom message handler.
+	peer_manager: RwLock<Weak<PeerManager>>,
 	keys_manager: Arc<KeysManager>,
 	liquidity_manager: Arc<LiquidityManager>,
 	config: Arc<Config>,
@@ -322,8 +323,8 @@ impl<L: Deref> LiquiditySource<L>
 where
 	L::Target: LdkLogger,
 {
-	pub(crate) fn set_peer_manager(&self, peer_manager: Arc<PeerManager>) {
-		*self.peer_manager.write().unwrap() = Some(peer_manager);
+	pub(crate) fn set_peer_manager(&self, peer_manager: &Arc<PeerManager>) {
+		*self.peer_manager.write().unwrap() = Arc::downgrade(peer_manager);
 	}
 
 	pub(crate) fn liquidity_manager(&self) -> Arc<LiquidityManager> {
@@ -742,9 +743,8 @@ where
 					return;
 				};
 
-				let init_features = if let Some(peer_manager) =
-					self.peer_manager.read().unwrap().as_ref()
-				{
+				let peer_manager = self.peer_manager.read().unwrap().upgrade();
+				let init_features = if let Some(peer_manager) = peer_manager {
 					// Fail if we're not connected to the prospective channel partner.
 					if let Some(peer) = peer_manager.peer_by_node_id(&their_network_key) {
 						peer.init_features
@@ -760,8 +760,11 @@ where
 						return;
 					}
 				} else {
-					debug_assert!(false, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
-					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
+					// A final service event can outlive the peer manager during teardown.
+					log_error!(
+						self.logger,
+						"Cannot open LSPS2 channel after peer manager teardown."
+					);
 					return;
 				};
 

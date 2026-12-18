@@ -355,7 +355,8 @@ impl RuntimeControl {
 	{
 		let tasks = mutex_lock(tasks);
 		if tasks.tasks.is_closed() {
-			self.work.record_failure(ShutdownError::TaskFailed);
+			// A listener or processor can race shutdown. This future was never admitted,
+			// so dropping it is not a failure of the work we promised to drain.
 			log_trace!(self.logger, "Ignoring {} task spawned during shutdown.", task_name);
 			return;
 		}

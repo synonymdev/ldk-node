@@ -2573,7 +2573,9 @@ fn build_with_store_internal(
 		Arc::clone(&keys_manager),
 	));
 
-	liquidity_source.as_ref().map(|l| l.set_peer_manager(Arc::clone(&peer_manager)));
+	if let Some(source) = &liquidity_source {
+		source.set_peer_manager(&peer_manager);
+	}
 
 	gossip_source.set_gossip_verifier(
 		Arc::clone(&chain_source),
@@ -2581,8 +2583,11 @@ fn build_with_store_internal(
 		runtime.control(),
 	);
 
-	let connection_manager =
-		Arc::new(ConnectionManager::new(Arc::clone(&peer_manager), Arc::clone(&logger)));
+	let connection_manager = Arc::new(ConnectionManager::new(
+		Arc::clone(&peer_manager),
+		Arc::clone(&gossip_source),
+		Arc::clone(&logger),
+	));
 
 	// Read output_sweeper, event_queue, and peer_store in parallel
 	let (output_sweeper_res, event_queue_res, peer_store_res) = {

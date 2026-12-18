@@ -155,13 +155,14 @@ impl Fixture {
 	fn node_with_listener(
 		&self, seed: u8, address: Option<lightning::ln::msgs::SocketAddress>,
 	) -> crate::Node {
-		self.build_node(seed, address, None)
+		self.build_node(seed, |builder| {
+			if let Some(address) = address {
+				builder.set_listening_addresses(vec![address]).unwrap();
+			}
+		})
 	}
 
-	fn build_node(
-		&self, seed: u8, address: Option<lightning::ln::msgs::SocketAddress>,
-		logger: Option<Arc<dyn LogWriter>>,
-	) -> crate::Node {
+	fn build_node(&self, seed: u8, configure: impl FnOnce(&mut NodeBuilder)) -> crate::Node {
 		let path = std::env::temp_dir().join(format!("ldk-quiescence-{}", rand::random::<u64>()));
 		let config = Config {
 			network: Network::Regtest,
@@ -170,15 +171,9 @@ impl Fixture {
 		};
 		let mut builder = NodeBuilder::from_config(config);
 		builder.set_entropy_seed_bytes([seed; 64]);
-		if let Some(address) = address {
-			builder.set_listening_addresses(vec![address]).unwrap();
-		}
-		if let Some(logger) = logger {
-			builder.set_custom_logger(logger);
-		} else {
-			builder.set_log_facade_logger();
-		}
+		builder.set_log_facade_logger();
 		builder.set_chain_source_esplora(self.url.clone(), None);
+		configure(&mut builder);
 		builder
 			.build_with_vss_store_and_header_provider(
 				self.url.clone(),
@@ -244,27 +239,127 @@ fn abandoned_shutdown_releases_only_after_the_last_writer_drops() {
 		let fixture = Fixture::new();
 		let node = fixture.node();
 		node.start().unwrap();
-		let store = node.shutdown_store.as_ref().unwrap().clone();
-		let fence = store.fence();
-		let (release, held) = tokio::sync::oneshot::channel();
-		node.runtime.spawn_background_task(async move {
-			let _ = held.await;
-		});
-		let mut owner = shutdown(node);
-		if wait_first {
-			assert_eq!(owner.wait(Duration::from_millis(20)), Err(ShutdownError::TimedOut));
-		}
-		assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
-		release.send(()).unwrap();
-		drop(owner);
-		// A detached writer can outlive the shutdown owner.
-		assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
-		drop(store);
-		fence.try_replace(Duration::from_secs(5)).expect("abandoned store remained live");
-		let replacement = fixture.node();
-		replacement.start().unwrap();
-		replacement.stop().unwrap();
+		check_abandoned_shutdown(&fixture, node, wait_first);
 	}
+}
+
+#[test]
+fn abandoned_shutdown_releases_liquidity_peer_manager() {
+	let peer = Fixture::new();
+	let id = peer.node_with_listener(43, None).node_id();
+	for lsps1 in [true, false] {
+		let fixture = Fixture::new();
+		let node = fixture.build_node(42, |builder| {
+			let addr =
+				lightning::ln::msgs::SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port: 1 };
+			if lsps1 {
+				builder.set_liquidity_source_lsps1(id, addr, None);
+			} else {
+				builder.set_liquidity_source_lsps2(id, addr, None);
+			}
+		});
+		node.start().unwrap();
+		check_abandoned_shutdown(&fixture, node, true);
+	}
+}
+
+#[test]
+fn abandoned_shutdown_releases_liquidity_provider() {
+	let fixture = Fixture::new();
+	let node = fixture.build_node(42, |builder| {
+		builder.set_liquidity_provider_lsps2(crate::liquidity::LSPS2ServiceConfig {
+			require_token: None,
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 100_000,
+			max_payment_size_msat: 1_000_000_000,
+			min_payment_size_msat: 0,
+			min_channel_lifetime: 100,
+			min_channel_opening_fee_msat: 0,
+			max_client_to_self_delay: 1024,
+			client_trusts_lsp: false,
+		});
+	});
+	node.start().unwrap();
+	check_abandoned_shutdown(&fixture, node, true);
+}
+
+#[test]
+fn abandoned_shutdown_releases_gossip_verifier() {
+	for rest in [false, true] {
+		let fixture = Fixture::new();
+		let node = fixture.build_node(42, |builder| {
+			let host = "127.0.0.1".to_owned();
+			if rest {
+				builder.set_chain_source_bitcoind_rest(
+					host.clone(),
+					0,
+					host,
+					0,
+					String::new(),
+					String::new(),
+				);
+			} else {
+				builder.set_chain_source_bitcoind_rpc(host, 0, String::new(), String::new());
+			}
+		});
+		// Building installs the real verifier. Mark the generation live without needing
+		// a running Bitcoin Core for fee estimates during node startup.
+		assert!(node.vss_store_fence.as_ref().unwrap().mark_live());
+		check_abandoned_shutdown(&fixture, node, true);
+	}
+}
+
+fn check_abandoned_shutdown(fixture: &Fixture, node: crate::Node, wait_first: bool) {
+	let store = node.shutdown_store.as_ref().unwrap().clone();
+	let fence = store.fence();
+	let gossip = Arc::downgrade(&node.gossip_source);
+	let worker = node.connection_manager.tracked_peer_manager().unwrap();
+	let (release, held) = tokio::sync::oneshot::channel();
+	node.runtime.spawn_background_task(async move {
+		let _ = held.await;
+	});
+	let mut owner = shutdown(node);
+	if wait_first {
+		assert_eq!(owner.wait(Duration::from_millis(20)), Err(ShutdownError::TimedOut));
+	}
+	assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+	release.send(()).unwrap();
+	drop(owner);
+	// A peer worker can still receive gossip after its original owner disappears.
+	assert!(gossip.upgrade().is_some());
+	drop(worker);
+	// A detached writer can outlive the shutdown owner.
+	assert_eq!(fence.try_replace(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+	drop(store);
+	fence.try_replace(Duration::from_secs(5)).expect("abandoned store remained live");
+	let replacement = fixture.node();
+	replacement.start().unwrap();
+	replacement.stop().unwrap();
+}
+
+#[test]
+fn refused_shutdown_spawns_do_not_fail_the_original_owner() {
+	let fixture = Fixture::new();
+	let node = fixture.node();
+	node.start().unwrap();
+	let runtime = node.runtime.control();
+	let listener =
+		runtime.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+	let addr = listener.local_addr().unwrap();
+	let (sent, received) = std::sync::mpsc::channel();
+	node.runtime.spawn_background_task(async move {
+		// Force the accept branch of a listener racing with shutdown.
+		let (socket, _) = listener.accept().await.unwrap();
+		runtime.spawn_cancellable_background_task(async move {
+			let _ = sent.send(socket);
+		});
+	});
+	let mut owner = shutdown(node);
+	let _client = TcpStream::connect(addr).unwrap();
+	assert_eq!(owner.wait(Duration::from_secs(5)), Ok(()));
+	assert!(matches!(received.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+	assert_eq!(owner.wait(Duration::ZERO), Ok(()));
 }
 
 struct PanicOnDisconnect(AtomicBool);
@@ -293,7 +388,9 @@ fn disconnect_panic_retains_owner_and_fails_repeated_waits() {
 	let peer = peer_fixture.node_with_listener(43, Some(address.clone()));
 	peer.start().unwrap();
 	let logger = Arc::new(PanicOnDisconnect(AtomicBool::new(false)));
-	let node = fixture.build_node(42, None, Some(logger.clone()));
+	let node = fixture.build_node(42, |builder| {
+		builder.set_custom_logger(logger.clone());
+	});
 	node.start().unwrap();
 	node.connect(peer.node_id(), address, false).unwrap();
 	let mut owner = shutdown(node);
