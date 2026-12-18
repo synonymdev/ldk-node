@@ -105,11 +105,20 @@ struct StoreFences {
 	changed: Condvar,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum StoreUse {
+	#[default]
+	Idle,
+	Live,
+	// The last handoff owner was lost before it could begin a controlled shutdown.
+	// Neither ordinary stop nor the last local writer can prove remote completion.
+	Abandoned,
+}
+
 #[derive(Default)]
 struct FenceState {
 	generation: u64,
-	// Whether a node runs on the current generation's store.
-	live: bool,
+	usage: StoreUse,
 	// Write calls of the current generation's store that have not returned.
 	writes_in_flight: usize,
 }
@@ -122,12 +131,19 @@ impl StoreFences {
 		let (mut stores, result) = self
 			.changed
 			.wait_timeout_while(stores, timeout, |stores| {
-				stores.get(store).is_some_and(|state| state.live || state.writes_in_flight > 0)
+				stores.get(store).is_some_and(|state| {
+					state.usage != StoreUse::Idle || state.writes_in_flight > 0
+				})
 			})
 			.unwrap();
 		if result.timed_out() {
 			let msg = match stores.get(store) {
-				Some(state) if state.live => "A node using this VSS store is still running",
+				Some(state) if state.usage == StoreUse::Abandoned => {
+					"The VSS shutdown handle was abandoned before shutdown"
+				},
+				Some(state) if state.usage == StoreUse::Live => {
+					"A node using this VSS store is still running"
+				},
 				_ => "Writes of the current store to this VSS store are still in flight",
 			};
 			return Err(Error::new(ErrorKind::TimedOut, msg));
@@ -144,18 +160,21 @@ impl StoreFences {
 	fn mark_live(&self, store: &StoreKey, generation: u64) -> bool {
 		let mut stores = self.stores.lock().unwrap();
 		match stores.get_mut(store).filter(|state| state.generation == generation) {
-			Some(state) => {
-				state.live = true;
+			Some(state) if state.usage != StoreUse::Abandoned => {
+				state.usage = StoreUse::Live;
 				true
 			},
-			None => false,
+			_ => false,
 		}
 	}
 
 	fn clear_live(&self, store: &StoreKey, generation: u64) {
 		let mut stores = self.stores.lock().unwrap();
-		if let Some(state) = stores.get_mut(store).filter(|state| state.generation == generation) {
-			state.live = false;
+		if let Some(state) = stores
+			.get_mut(store)
+			.filter(|state| state.generation == generation && state.usage == StoreUse::Live)
+		{
+			state.usage = StoreUse::Idle;
 			self.changed.notify_all();
 		}
 	}
@@ -207,6 +226,18 @@ impl StoreFence {
 	/// its writes are then dropped and its node must not run.
 	pub(crate) fn mark_live(&self) -> bool {
 		STORE_FENCES.mark_live(&self.store, self.generation)
+	}
+
+	/// Keep this live generation fenced for the process lifetime. An unstarted or
+	/// already stopped node has no live mark to preserve.
+	pub(crate) fn abandon_live(&self) {
+		let mut stores = STORE_FENCES.stores.lock().unwrap();
+		if let Some(state) = stores
+			.get_mut(&self.store)
+			.filter(|state| state.generation == self.generation && state.usage == StoreUse::Live)
+		{
+			state.usage = StoreUse::Abandoned;
+		}
 	}
 
 	/// Marks the store's node as stopped.
@@ -1492,7 +1523,12 @@ mod store_fences_tests {
 	}
 
 	fn is_live(fence: &StoreFence) -> bool {
-		STORE_FENCES.stores.lock().unwrap().get(&fence.store).is_some_and(|state| state.live)
+		STORE_FENCES
+			.stores
+			.lock()
+			.unwrap()
+			.get(&fence.store)
+			.is_some_and(|state| state.usage == StoreUse::Live)
 	}
 
 	#[test]
