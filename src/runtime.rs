@@ -414,6 +414,13 @@ impl RuntimeControl {
 
 	pub(crate) fn drain_processor(&self, timeout: Duration) -> Result<(), ShutdownError> {
 		let mut slot = mutex_lock(&self.background_processor_task);
+		if slot.is_none() {
+			// Ordinary stop can detach a processor still inside its final poll. Restart
+			// drains it before installing a new processor, so only one slot can be live.
+			// Keep its handle across timeouts so VSS stays open for the final write.
+			drop(slot);
+			slot = mutex_lock(&self.leftover_processor_task);
+		}
 		let Some(task) = slot.as_mut() else {
 			return Ok(());
 		};
@@ -508,7 +515,7 @@ impl RuntimeControl {
 		))
 	}
 
-	fn wait_on_background_processor_task_with_timeout(
+	pub(crate) fn wait_on_background_processor_task_with_timeout(
 		&self, shutdown_timeout: Duration,
 	) -> Result<(), LdkIoError> {
 		let Some(mut task) = mutex_lock(&self.background_processor_task).take() else {

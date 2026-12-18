@@ -455,6 +455,40 @@ fn retained_owner_waits_for_background_then_processor_without_replay() {
 }
 
 #[test]
+fn detached_processor_keeps_vss_open_until_its_final_write() {
+	let fixture = Fixture::new();
+	let node = fixture.node();
+	let store = node.shutdown_store.as_ref().unwrap().clone();
+	let (started, running) = std::sync::mpsc::channel();
+	let (release, held) = std::sync::mpsc::channel();
+	node.runtime.spawn_background_processor_task(
+		async move {
+			started.send(()).unwrap();
+			// Stay inside a poll through both ordinary stop deadlines, just before persistence.
+			if held.recv_timeout(Duration::from_secs(10)).is_err() {
+				return Err(io::Error::new(io::ErrorKind::TimedOut, "processor not released"));
+			}
+			lightning::util::persist::KVStore::write(&*store, "", "", "final", vec![1]).await
+		},
+		|_| {},
+	);
+	running.recv_timeout(Duration::from_secs(5)).unwrap();
+	node.runtime.wait_on_background_processor_task_with_timeout(Duration::from_millis(10)).unwrap();
+	let before = fixture.writes.load(Ordering::Acquire);
+	let mut owner = shutdown(node);
+	let first = owner.wait(Duration::from_millis(50));
+	let retry = owner.wait(Duration::ZERO);
+	release.send(()).unwrap();
+	assert_eq!(first, Err(ShutdownError::TimedOut));
+	assert_eq!(retry, Err(ShutdownError::TimedOut));
+	// The ordinary stop already attempted cancellation. Draining must not erase that failure.
+	assert_eq!(owner.wait(Duration::from_secs(5)), Err(ShutdownError::TaskFailed));
+	assert_eq!(fixture.writes.load(Ordering::Acquire), before + 1);
+	assert_eq!(owner.wait(Duration::ZERO), Err(ShutdownError::TaskFailed));
+	assert_eq!(fixture.writes.load(Ordering::Acquire), before + 1);
+}
+
+#[test]
 fn persistence_panic_and_cancelled_background_failures_remain_on_original_owner() {
 	if ran_in_panic_child() {
 		return;
