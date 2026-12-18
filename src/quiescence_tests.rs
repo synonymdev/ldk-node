@@ -465,7 +465,7 @@ fn detached_processor_keeps_vss_open_until_its_final_write() {
 		async move {
 			started.send(()).unwrap();
 			// Stay inside a poll through both ordinary stop deadlines, just before persistence.
-			if held.recv_timeout(Duration::from_secs(10)).is_err() {
+			if tokio::task::block_in_place(|| held.recv_timeout(Duration::from_secs(10))).is_err() {
 				return Err(io::Error::new(io::ErrorKind::TimedOut, "processor not released"));
 			}
 			lightning::util::persist::KVStore::write(&*store, "", "", "final", vec![1]).await
