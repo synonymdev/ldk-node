@@ -101,6 +101,7 @@
 
 ## Synonym Fork Additions
 
+- Add a Rust-only consuming VSS shutdown owner that waits for original native work and final persistence, retains timeouts and failures, and refuses entry while exported child handles remain. This is source preparation; mobile bindings and migration activation are unchanged.
 - Additional on-chain wallets (monitored address types and derived accounts) sync in the background on their own `additional_wallet_sync_interval_secs` interval, apart from the primary wallet, and over their own Electrum connection, so their sync no longer delays or times out the primary wallet's. Their pass reports `SyncCompleted` with the new `SyncType::AdditionalOnchainWallets`, while `SyncType::OnchainWallet` now covers the primary wallet only.
 - Added `build_with_vss_store_and_lnurl_auth_key_domain`, which signs VSS LNURL-auth for a fixed key domain while calling the auth server on a subdomain of it, so wallets keep their VSS identity when the auth server moves to that subdomain.
 - Accept incoming payments up to the full channel value, instead of 10% of it, on nodes that cannot announce channels (no node alias or listening addresses), for channels opened after the update.

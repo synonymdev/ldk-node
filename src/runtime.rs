@@ -9,10 +9,11 @@ use std::future::Future;
 use std::io;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SendError};
+use std::sync::mpsc::{sync_channel, SendError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lightning::io::{Error as LdkIoError, ErrorKind as LdkIoErrorKind};
 use tokio::task::JoinHandle;
@@ -24,6 +25,7 @@ use crate::config::{
 };
 use crate::error::Error;
 use crate::logger::{log_debug, log_error, log_trace, LdkLogger, Logger};
+use crate::quiescence::{ShutdownError, WorkTracker};
 
 /// Name of the thread that shuts an owned runtime down once detached work has ended.
 const RUNTIME_REAPER_THREAD_NAME: &str = "ldk-node-runtime-reaper";
@@ -38,6 +40,36 @@ fn rwlock_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 
 fn rwlock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 	lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Wait for a tracker or join handle on the caller's clock. A task we're draining may
+/// occupy the runtime's only worker and prevent its timer driver from making progress.
+fn wait_for_drain<F: Future>(timeout: Duration, future: F) -> Result<F::Output, ShutdownError> {
+	struct Notify(SyncSender<()>);
+	impl Wake for Notify {
+		fn wake(self: Arc<Self>) {
+			// Coalesce notifications, including a wake between polling and waiting.
+			let _ = self.0.try_send(());
+		}
+	}
+
+	let deadline = Instant::now().checked_add(timeout).ok_or(ShutdownError::TimedOut)?;
+	tokio::task::block_in_place(move || {
+		let (sender, receiver) = sync_channel(1);
+		let waker = Waker::from(Arc::new(Notify(sender)));
+		let mut cx = Context::from_waker(&waker);
+		let mut future = std::pin::pin!(future);
+		loop {
+			// Even a zero-duration retry must observe an already completed task.
+			if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+				return Ok(result);
+			}
+			let remaining = deadline.saturating_duration_since(Instant::now());
+			if remaining.is_zero() || receiver.recv_timeout(remaining).is_err() {
+				return Err(ShutdownError::TimedOut);
+			}
+		}
+	})
 }
 
 /// Owns the Tokio runtime when ldk-node creates one.
@@ -65,6 +97,10 @@ impl Runtime {
 				Ok(Self::with_owned_runtime(runtime, logger))
 			},
 		}
+	}
+
+	pub(crate) fn owns_runtime(&self) -> bool {
+		self.owned_runtime.is_some()
 	}
 
 	pub fn with_handle(handle: tokio::runtime::Handle, logger: Arc<Logger>) -> Self {
@@ -175,6 +211,7 @@ pub(crate) struct RuntimeControl {
 	leftover_task_trackers: Mutex<Vec<TaskTracker>>,
 	leftover_processor_task: Mutex<Option<JoinHandle<Result<(), LdkIoError>>>>,
 	logger: Arc<Logger>,
+	work: Arc<WorkTracker>,
 }
 
 struct TrackedTasks {
@@ -214,7 +251,12 @@ impl RuntimeControl {
 			leftover_task_trackers: Mutex::new(Vec::new()),
 			leftover_processor_task: Mutex::new(None),
 			logger,
+			work: Arc::new(WorkTracker::default()),
 		}
+	}
+
+	pub(crate) fn persistence_recorder(&self) -> Arc<WorkTracker> {
+		Arc::clone(&self.work)
 	}
 
 	pub fn allow_task_spawns(&self) -> bool {
@@ -344,21 +386,29 @@ impl RuntimeControl {
 	{
 		let tasks = mutex_lock(tasks);
 		if tasks.tasks.is_closed() {
+			// A listener or processor can race shutdown. This future was never admitted,
+			// so dropping it is not a failure of the work we promised to drain.
 			log_trace!(self.logger, "Ignoring {} task spawned during shutdown.", task_name);
 			return;
 		}
 
+		let permit = match self.work.admit() {
+			Ok(permit) => permit,
+			Err(_) => return,
+		};
 		let cancellation_token = tasks.cancellation_token.clone();
-		let _ = tasks.tasks.spawn_on(
+		drop(tasks.tasks.spawn_on(
 			async move {
 				tokio::select! {
 					biased;
+					// A task that has finished (including a cooperative stop signal) was not
+					// interrupted. Only cancellation of a still-pending future fails its permit.
+					_ = future => { permit.complete(None); },
 					_ = cancellation_token.cancelled() => {},
-					_ = future => {},
 				}
 			},
 			&self.handle,
-		);
+		));
 	}
 
 	pub fn spawn_background_processor_task<F, C>(&self, future: F, on_failure: C)
@@ -375,6 +425,39 @@ impl RuntimeControl {
 			}
 			result
 		}));
+	}
+
+	/// Unlike ordinary stop, this never aborts an admitted future to meet the deadline.
+	pub(crate) fn drain_background(&self, timeout: Duration) -> Result<(), ShutdownError> {
+		let background = mutex_lock(&self.background_tasks).tasks.clone();
+		let cancellable = mutex_lock(&self.cancellable_background_tasks).tasks.clone();
+		wait_for_drain(timeout, async {
+			background.wait().await;
+			cancellable.wait().await;
+		})?;
+		self.work.close();
+		self.work.wait(Duration::ZERO)
+	}
+
+	pub(crate) fn drain_processor(&self, timeout: Duration) -> Result<(), ShutdownError> {
+		let mut slot = mutex_lock(&self.background_processor_task);
+		if slot.is_none() {
+			// Ordinary stop can detach a processor still inside its final poll. Restart
+			// drains it before installing a new processor, so only one slot can be live.
+			// Keep its handle across timeouts so VSS stays open for the final write.
+			drop(slot);
+			slot = mutex_lock(&self.leftover_processor_task);
+		}
+		let Some(task) = slot.as_mut() else {
+			return Ok(());
+		};
+		let result = wait_for_drain(timeout, task)?;
+		slot.take();
+		match result {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(_)) => Err(ShutdownError::PersistenceFailed),
+			Err(_) => Err(ShutdownError::TaskFailed),
+		}
 	}
 
 	pub fn try_block_on<F: Future>(&self, future: F) -> Result<F::Output, Error> {
@@ -454,7 +537,7 @@ impl RuntimeControl {
 		))
 	}
 
-	fn wait_on_background_processor_task_with_timeout(
+	pub(crate) fn wait_on_background_processor_task_with_timeout(
 		&self, shutdown_timeout: Duration,
 	) -> Result<(), LdkIoError> {
 		let Some(mut task) = mutex_lock(&self.background_processor_task).take() else {
@@ -476,6 +559,7 @@ impl RuntimeControl {
 				))),
 				Err(e) => {
 					log_error!(self.logger, "Stopping event handling timed out: {}", e);
+					self.work.record_failure(ShutdownError::TaskFailed);
 					task.abort();
 					match tokio::time::timeout(shutdown_timeout, &mut task).await {
 						Err(e) => {
@@ -507,6 +591,8 @@ impl RuntimeControl {
 
 		if result.is_ok() {
 			log_debug!(self.logger, "Stopped background processing of events.");
+		} else {
+			self.work.record_failure(ShutdownError::PersistenceFailed);
 		}
 		result
 	}
@@ -541,6 +627,7 @@ impl Drop for RuntimeControl {
 /// must drive the persistence future they are waiting for.
 pub(crate) struct StoreRuntime {
 	runtime: Option<tokio::runtime::Runtime>,
+	work: Arc<WorkTracker>,
 }
 
 impl StoreRuntime {
@@ -563,19 +650,59 @@ impl StoreRuntime {
 					format!("Failed to build {runtime_name} runtime: {e}"),
 				)
 			})?;
-		Ok(Self { runtime: Some(runtime) })
+		Ok(Self { runtime: Some(runtime), work: Arc::new(WorkTracker::default()) })
 	}
 
 	pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
 		self.runtime.as_ref().expect("store runtime must be available").handle()
 	}
 
-	pub(crate) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+	pub(crate) fn close_and_drain(&self, timeout: Duration) -> Result<(), ShutdownError> {
+		self.work.close();
+		tokio::task::block_in_place(|| self.work.wait(timeout))
+	}
+
+	/// Runs `future` on the store's runtime and waits for it on this thread, on a std channel rather than
+	/// with `Handle::block_on`. Sync calls are made from async code on caller threads (e.g. a node
+	/// metrics write while `Node::sync_wallets` blocks on its passes); a nested `block_on` there shares
+	/// the thread's tokio parker with the outer one and can take the wakeup meant for a future beside
+	/// it, which then never runs again.
+	pub(crate) fn block_on_store<F, T>(&self, future: F, mutation: bool) -> Result<T, LdkIoError>
 	where
-		F: Future + Send + 'static,
-		F::Output: Send + 'static,
+		F: Future<Output = Result<T, LdkIoError>> + Send + 'static,
+		T: Send + 'static,
 	{
-		self.handle().spawn(future)
+		let permit = self.work.admit()?;
+		tokio::task::block_in_place(move || {
+			let (tx, rx) = sync_channel(1);
+			self.handle().spawn(async move {
+				let result = future.await;
+				permit.complete(
+					(mutation && result.is_err()).then_some(ShutdownError::PersistenceFailed),
+				);
+				let _ = tx.send(result);
+			});
+			rx.recv().unwrap_or_else(|_| {
+				Err(LdkIoError::new(LdkIoErrorKind::Other, "VSS runtime task failed"))
+			})
+		})
+	}
+
+	pub(crate) fn spawn_store<F, T>(
+		&self, future: F, mutation: bool,
+	) -> io::Result<JoinHandle<Result<T, LdkIoError>>>
+	where
+		F: Future<Output = Result<T, LdkIoError>> + Send + 'static,
+		T: Send + 'static,
+	{
+		let permit = self.work.admit()?;
+		Ok(self.handle().spawn(async move {
+			let result = future.await;
+			permit.complete(
+				(mutation && result.is_err()).then_some(ShutdownError::PersistenceFailed),
+			);
+			result
+		}))
 	}
 
 	pub(crate) fn shutdown_background(mut self) {
@@ -631,6 +758,32 @@ mod tests {
 			.build()
 			.unwrap();
 		Runtime::with_owned_runtime(runtime, Arc::new(Logger::new_log_facade()))
+	}
+
+	#[test]
+	fn cancellation_distinguishes_ready_completion_from_pending_work() {
+		for ready in [true, false] {
+			// Queue without driving this runtime: both completion and cancellation are
+			// ready on the first poll, independently of worker-thread scheduling.
+			let executor =
+				tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+			let runtime =
+				Runtime::with_handle(executor.handle().clone(), Arc::new(Logger::new_log_facade()));
+			runtime.spawn_cancellable_background_task(async move {
+				if !ready {
+					std::future::pending::<()>().await;
+				}
+			});
+			runtime.cancel_tracked_tasks();
+			let tasks = mutex_lock(&runtime.cancellable_background_tasks).tasks.clone();
+			executor.block_on(async {
+				tokio::time::timeout(Duration::from_secs(2), tasks.wait()).await.unwrap();
+			});
+			runtime.work.close();
+			let expected = if ready { Ok(()) } else { Err(ShutdownError::TaskFailed) };
+			assert_eq!(runtime.work.wait(Duration::ZERO), expected);
+			assert_eq!(runtime.work.wait(Duration::ZERO), expected);
+		}
 	}
 
 	#[test]
@@ -777,6 +930,55 @@ mod tests {
 		runtime.wait_on_background_processor_task_with_timeout(Duration::from_millis(10)).unwrap();
 
 		runtime.block_on(dropped_receiver).unwrap();
+	}
+
+	#[test]
+	fn drain_deadlines_do_not_depend_on_the_only_worker() {
+		#[derive(Clone, Copy, Debug)]
+		enum Drain {
+			Background,
+			Processor,
+			DetachedProcessor,
+		}
+
+		for kind in [Drain::Background, Drain::Processor, Drain::DetachedProcessor] {
+			let runtime = test_runtime_with_workers(1);
+			let (started, running) = sync_channel(1);
+			let (release, held) = sync_channel(1);
+			let blocked = async move {
+				started.send(()).unwrap();
+				// Deliberately occupy the only worker, including its timer driver.
+				let _ = held.recv_timeout(Duration::from_secs(3));
+			};
+			match kind {
+				Drain::Background => runtime.spawn_background_task(blocked),
+				_ => runtime.spawn_background_processor_task(
+					async move {
+						blocked.await;
+						Ok(())
+					},
+					|_| {},
+				),
+			}
+			running.recv_timeout(Duration::from_secs(2)).unwrap();
+			runtime.close_task_admission();
+			if matches!(kind, Drain::DetachedProcessor) {
+				runtime.detach_live_work();
+			}
+			let drain = |timeout| match kind {
+				Drain::Background => runtime.drain_background(timeout),
+				_ => runtime.drain_processor(timeout),
+			};
+			let start = std::time::Instant::now();
+			let first = drain(Duration::from_millis(30));
+			let retry = drain(Duration::ZERO);
+			let elapsed = start.elapsed();
+			let _ = release.send(());
+			assert!(elapsed < Duration::from_secs(1), "{kind:?} took {elapsed:?}");
+			assert_eq!(first, Err(ShutdownError::TimedOut));
+			assert_eq!(retry, Err(ShutdownError::TimedOut));
+			assert_eq!(drain(Duration::from_secs(2)), Ok(()));
+		}
 	}
 
 	#[test]

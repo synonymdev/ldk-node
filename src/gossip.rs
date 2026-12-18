@@ -32,6 +32,16 @@ pub(crate) enum GossipSource {
 	},
 }
 
+impl Drop for GossipSource {
+	fn drop(&mut self) {
+		// The verifier owns both the sync and a callback retaining the peer manager.
+		// Break the cycle only at final teardown, never during a restartable stop.
+		if let Self::P2PNetwork { gossip_sync } = self {
+			gossip_sync.add_utxo_lookup(None);
+		}
+	}
+}
+
 impl GossipSource {
 	pub fn new_p2p(network_graph: Arc<Graph>, logger: Arc<Logger>) -> Self {
 		let gossip_sync = Arc::new(P2PGossipSync::new(

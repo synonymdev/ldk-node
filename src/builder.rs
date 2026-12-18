@@ -947,7 +947,8 @@ impl NodeBuilder {
 				})?;
 		let vss_store_fence = vss_store.fence();
 
-		build_with_store_internal(
+		let vss_store = Arc::new(vss_store);
+		let mut node = build_with_store_internal(
 			config,
 			self.chain_data_source_config.as_ref(),
 			self.gossip_source_config.as_ref(),
@@ -957,10 +958,12 @@ impl NodeBuilder {
 			seed_bytes,
 			runtime,
 			logger,
-			Arc::new(vss_store),
+			vss_store.clone(),
 			Some(vss_store_fence),
 			self.channel_data_migration.as_ref(),
-		)
+		)?;
+		node.shutdown_store = Some(vss_store);
+		Ok(node)
 	}
 
 	/// Builds a [`Node`] instance according to the options previously configured.
@@ -2570,7 +2573,9 @@ fn build_with_store_internal(
 		Arc::clone(&keys_manager),
 	));
 
-	liquidity_source.as_ref().map(|l| l.set_peer_manager(Arc::clone(&peer_manager)));
+	if let Some(source) = &liquidity_source {
+		source.set_peer_manager(&peer_manager);
+	}
 
 	gossip_source.set_gossip_verifier(
 		Arc::clone(&chain_source),
@@ -2578,8 +2583,11 @@ fn build_with_store_internal(
 		runtime.control(),
 	);
 
-	let connection_manager =
-		Arc::new(ConnectionManager::new(Arc::clone(&peer_manager), Arc::clone(&logger)));
+	let connection_manager = Arc::new(ConnectionManager::new(
+		Arc::clone(&peer_manager),
+		Arc::clone(&gossip_source),
+		Arc::clone(&logger),
+	));
 
 	// Read output_sweeper, event_queue, and peer_store in parallel
 	let (output_sweeper_res, event_queue_res, peer_store_res) = {
@@ -2743,6 +2751,9 @@ fn build_with_store_internal(
 		rgs_peer_recovery_exclusions: Arc::new(RgsPeerRecoveryExclusions::default()),
 		payment_store,
 		lifecycle_lock: Mutex::new(()),
+		shutdown_owner: Arc::new(()),
+		strict_shutdown: Arc::new(AtomicBool::new(false)),
+		shutdown_store: None,
 		is_running,
 		background_processor_failed: Arc::new(AtomicBool::new(false)),
 		background_processor_generation: Arc::new(AtomicU64::new(0)),
