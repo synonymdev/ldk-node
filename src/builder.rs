@@ -2221,28 +2221,33 @@ fn build_with_store_internal(
 
 	// Read channel monitors and scorer data in parallel
 	let (monitors_result, scorer_data_res) = {
-		// A persister of its own, so that only this read goes through the read-ahead store.
-		let read_ahead_store = MonitorReadAheadStore::new(
-			Arc::clone(&kv_store),
-			runtime.handle().clone(),
-			PERSISTER_MAX_PENDING_UPDATES,
-		);
-		let monitor_reader = MonitorUpdatingPersister::new(
-			Arc::new(read_ahead_store),
-			Arc::clone(&logger),
-			PERSISTER_MAX_PENDING_UPDATES,
-			Arc::clone(&keys_manager),
-			Arc::clone(&keys_manager),
-			Arc::clone(&tx_broadcaster),
-			Arc::clone(&fee_estimator),
-		);
+		let persister_clone = Arc::clone(&persister);
+		// Only a VSS store comes with a fence, and only there reading ahead saves time. It has a
+		// persister of its own, so that nothing but this read goes through the read-ahead store.
+		let read_ahead_persister = vss_store_fence.is_some().then(|| {
+			let read_ahead_store = MonitorReadAheadStore::new(
+				Arc::clone(&kv_store),
+				runtime.handle().clone(),
+				PERSISTER_MAX_PENDING_UPDATES,
+			);
+			MonitorUpdatingPersister::new(
+				Arc::new(read_ahead_store),
+				Arc::clone(&logger),
+				PERSISTER_MAX_PENDING_UPDATES,
+				Arc::clone(&keys_manager),
+				Arc::clone(&keys_manager),
+				Arc::clone(&tx_broadcaster),
+				Arc::clone(&fee_estimator),
+			)
+		});
 		let store1 = Arc::clone(&kv_store);
 
 		runtime.block_on(async {
 			tokio::join!(
 				// Task 1: read channel monitors (blocking)
-				tokio::task::spawn_blocking(move || {
-					monitor_reader.read_all_channel_monitors_with_updates()
+				tokio::task::spawn_blocking(move || match read_ahead_persister {
+					Some(persister) => persister.read_all_channel_monitors_with_updates(),
+					None => persister_clone.read_all_channel_monitors_with_updates(),
 				}),
 				// Task 2: read scorer (async)
 				KVStore::read(

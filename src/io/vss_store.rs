@@ -542,7 +542,7 @@ impl KVStore for VssStore {
 					.read_internal(&inner.client, primary_namespace, secondary_namespace, key)
 					.await
 			});
-			// Ends the request and its retries if the caller stops waiting for them.
+			// Asks the request and its retries to end if the caller stops waiting for them.
 			AbortOnDropHandle::new(task).await.map_err(|e| {
 				io::Error::new(io::ErrorKind::Other, format!("VSS runtime task failed: {}", e))
 			})?

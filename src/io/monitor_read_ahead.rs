@@ -29,7 +29,7 @@ enum UpdateRead {
 	Done(ReadResult),
 }
 
-/// The reads of one channel's updates from `next_update_id` on. Dropping them ends them.
+/// The reads of one channel's updates from `next_update_id` on. Dropping them asks them to end.
 #[derive(Default)]
 struct UpdateReads {
 	monitor_key: String,
@@ -70,8 +70,13 @@ impl UpdateReads {
 ///
 /// The persister still decides which updates it applies, in which order, and where they end: each
 /// gets the result of its own read, be it the update, `NotFound` or a failure, and only when it is
-/// asked for. Everything read behind the end is dropped unseen, so it neither fails nor delays the
-/// build. All other calls go to the wrapped store as they are.
+/// asked for. An update that was missing when it was read ahead is read again at that moment, as an
+/// earlier node's write may have reached the store since. Everything read behind the end is dropped
+/// unseen, so it neither fails nor delays the build. All other calls go to the wrapped store as
+/// they are.
+///
+/// Meant for VSS, where each read is a round trip. A local store gains nothing, and the reads of
+/// SQLite are blocking jobs, which can't be ended and may have to wait for the thread of this one.
 pub(crate) struct MonitorReadAheadStore {
 	store: Arc<DynStore>,
 	runtime: Handle,
@@ -109,7 +114,8 @@ impl MonitorReadAheadStore {
 			return Ok(update);
 		}
 
-		if ahead.reads.is_empty() {
+		let read_ahead = !ahead.reads.is_empty();
+		if !read_ahead {
 			ahead.reads = (update_id..=self.last_concurrent_update_id(update_id))
 				.map(|id| {
 					let name = UpdateName::from(id);
@@ -119,7 +125,14 @@ impl MonitorReadAheadStore {
 				})
 				.collect();
 		}
-		let res = self.runtime.block_on(ahead.next());
+		let mut res = self.runtime.block_on(ahead.next());
+		let is_missing = matches!(&res, Err(e) if e.kind() == io::ErrorKind::NotFound);
+		if is_missing && read_ahead {
+			// It may have been stored since, and those behind it as well.
+			ahead.reads.clear();
+			let name = UpdateName::from(update_id);
+			res = KVStoreSync::read(&*self.store, primary_namespace, monitor_key, name.as_str());
+		}
 		match res {
 			Ok(_) => ahead.next_update_id = update_id.saturating_add(1),
 			// The persister asks for nothing behind a missing update or a failure.
@@ -176,6 +189,7 @@ mod tests {
 		CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
 		MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL,
 	};
+	use lightning::util::ser::Writeable;
 	use lightning::util::test_channel_signer::TestChannelSigner;
 	use lightning::{check_added_monitors, check_closed_broadcast, check_closed_event};
 
@@ -196,12 +210,14 @@ mod tests {
 		}
 	}
 
-	/// A store whose reads of single updates can fail or take long, and which notes every call.
+	/// A store whose reads of single updates can fail, take long or find the update only the second
+	/// time, and which notes every call.
 	struct TestStore {
 		inner: InMemoryStore,
 		delay: Duration,
 		slow: Mutex<HashSet<String>>,
 		failing: Mutex<HashSet<String>>,
+		late: Mutex<HashSet<String>>,
 		reads: Mutex<Vec<String>>,
 		changes: Mutex<Vec<String>>,
 		running: Arc<AtomicUsize>,
@@ -215,6 +231,7 @@ mod tests {
 				delay,
 				slow: Mutex::default(),
 				failing: Mutex::default(),
+				late: Mutex::default(),
 				reads: Mutex::default(),
 				changes: Mutex::default(),
 				running: Arc::default(),
@@ -249,6 +266,10 @@ mod tests {
 			let is_update = primary == UPDATES;
 			let read = if is_update { format!("update {key}") } else { format!("{primary} {key}") };
 			self.reads.lock().unwrap().push(read);
+			if is_update && self.late.lock().unwrap().remove(key) {
+				let err = io::Error::new(io::ErrorKind::NotFound, "not stored yet");
+				return (self.delay, Err(err));
+			}
 			if is_update && self.failing.lock().unwrap().contains(key) {
 				let err = io::Error::new(io::ErrorKind::ConnectionReset, "simulated failure");
 				return (self.delay, Err(err));
@@ -402,6 +423,24 @@ mod tests {
 		(expected_reads, store.update_reads())
 	}
 
+	/// Stores the only channel's monitor as it was after `update_id` and leaves its updates where
+	/// they are, as a node does that ends before it has removed them.
+	fn store_full_monitor(store: &Arc<TestStore>, cfg: &TestChanMonCfg, update_id: u64) {
+		let key = store.monitor_keys().remove(0);
+		let next = (update_id + 1).to_string();
+		let update = KVStoreSync::read(&store.inner, UPDATES, &key, &next).unwrap();
+		store.remove_update(&key, update_id + 1);
+		let monitors = read_with(Arc::clone(store), cfg).unwrap();
+		assert_eq!(latest_update_ids(&monitors), [update_id]);
+		KVStoreSync::write(&store.inner, UPDATES, &key, &next, update).unwrap();
+		let bytes = [MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL, &monitors[0].1.encode()].concat();
+		let secondary = CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE;
+		KVStoreSync::write(&store.inner, MONITORS, secondary, &key, bytes).unwrap();
+		// A full monitor is stored in place of this update.
+		store.remove_update(&key, update_id);
+		store.forget_calls();
+	}
+
 	fn latest_update_ids(monitors: &Monitors) -> Vec<u64> {
 		monitors.iter().map(|(_, monitor)| monitor.get_latest_update_id()).collect()
 	}
@@ -412,8 +451,8 @@ mod tests {
 		let cfgs = make_channels(&store, 1, 4, false, MAX_PENDING_UPDATES);
 		let (one_by_one, ahead) = assert_same_monitors(&store, &cfgs[0]);
 		assert_eq!(one_by_one, (1..=21).collect::<Vec<_>>());
-		// The first one alone, then 2 to 9, 10 to 17 and 18 to 25.
-		assert_eq!(ahead, (1..=25).collect::<Vec<_>>());
+		// The first one alone, then 2 to 9, 10 to 17 and 18 to 25, and the missing one again.
+		assert_eq!(ahead, (1..=25).chain([21]).collect::<Vec<_>>());
 		assert_eq!(store.most_running.load(Ordering::SeqCst), MAX_CONCURRENT_READS as usize);
 		assert_eq!(latest_update_ids(&read_ahead(&store, &cfgs[0]).unwrap()), [20]);
 	}
@@ -434,8 +473,48 @@ mod tests {
 		store.remove_update(&store.monitor_keys()[0], 100);
 		let (one_by_one, ahead) = assert_same_monitors(&store, &cfgs[0]);
 		assert_eq!(one_by_one, (1..=100).collect::<Vec<_>>());
-		assert_eq!(ahead, one_by_one);
+		assert_eq!(ahead, (1..=100).chain([100]).collect::<Vec<_>>());
 		assert_eq!(latest_update_ids(&read_ahead(&store, &cfgs[0]).unwrap()), [99]);
+
+		// The same with the monitor stored at the 100th update, before the one at the 200th.
+		let store = TestStore::new(Duration::ZERO);
+		let cfgs = make_channels(&store, 1, 40, false, 1000);
+		store.remove_update(&store.monitor_keys()[0], 200);
+		store_full_monitor(&store, &cfgs[0], 100);
+		let (one_by_one, ahead) = assert_same_monitors(&store, &cfgs[0]);
+		assert_eq!(one_by_one, (101..=200).collect::<Vec<_>>());
+		assert_eq!(ahead, (101..=200).chain([200]).collect::<Vec<_>>());
+		assert_eq!(latest_update_ids(&read_ahead(&store, &cfgs[0]).unwrap()), [199]);
+	}
+
+	#[test]
+	fn reads_no_update_left_behind_by_a_full_monitor() {
+		let store = TestStore::new(Duration::ZERO);
+		let cfgs = make_channels(&store, 1, 20, true, 1000);
+		store_full_monitor(&store, &cfgs[0], 100);
+		let key = store.monitor_keys().remove(0);
+		assert_eq!(KVStoreSync::list(&store.inner, UPDATES, &key).unwrap().len(), 100);
+		let (one_by_one, ahead) = assert_same_monitors(&store, &cfgs[0]);
+		assert_eq!((one_by_one, ahead), (vec![101, 102], (101..=109).collect()));
+		assert_eq!(latest_update_ids(&read_ahead(&store, &cfgs[0]).unwrap()), [101]);
+	}
+
+	#[test]
+	fn reads_no_update_of_a_monitor_with_the_legacy_closed_id() {
+		// LDK before 0.1 gave the monitor of a closed channel the highest id there is.
+		let store = TestStore::new(Duration::ZERO);
+		let cfgs = make_channels(&store, 1, 1, false, MAX_PENDING_UPDATES);
+		let (key, secondary) =
+			(store.monitor_keys().remove(0), CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE);
+		let mut bytes = KVStoreSync::read(&store.inner, MONITORS, secondary, &key).unwrap();
+		// The id follows the sentinel and two bytes with the version.
+		let start = MONITOR_UPDATING_PERSISTER_PREPEND_SENTINEL.len() + 2;
+		let id = &mut bytes[start..start + 8];
+		assert_eq!(id, 0u64.to_be_bytes());
+		id.copy_from_slice(&u64::MAX.to_be_bytes());
+		KVStoreSync::write(&store.inner, MONITORS, secondary, &key, bytes).unwrap();
+		assert_eq!(assert_same_monitors(&store, &cfgs[0]), (vec![], vec![]));
+		assert_eq!(latest_update_ids(&read_ahead(&store, &cfgs[0]).unwrap()), [u64::MAX]);
 	}
 
 	#[test]
@@ -475,6 +554,40 @@ mod tests {
 	}
 
 	#[test]
+	fn applies_an_update_stored_after_it_was_read_ahead() {
+		for late in [vec![3], vec![6], vec![9], vec![11], vec![20], vec![6, 7, 12]] {
+			let store = TestStore::new(Duration::from_millis(5));
+			let cfgs = make_channels(&store, 1, 4, false, MAX_PENDING_UPDATES);
+			let expected = read_with(Arc::clone(&store), &cfgs[0]).unwrap();
+			store.late.lock().unwrap().extend(late.iter().map(|id: &u64| id.to_string()));
+			let monitors = read_ahead(&store, &cfgs[0]).unwrap();
+			assert_eq!(latest_update_ids(&monitors), [20], "{late:?}");
+			assert!(monitors == expected);
+		}
+	}
+
+	#[test]
+	fn reads_anew_behind_an_update_stored_after_it_was_read_ahead() {
+		let store = TestStore::new(Duration::from_millis(5));
+		let cfgs = make_channels(&store, 1, 4, false, MAX_PENDING_UPDATES);
+		store.late.lock().unwrap().insert(6.to_string());
+		read_ahead(&store, &cfgs[0]).unwrap();
+		// 1, 2 to 9, 6 again, 7 to 14, 15 to 22 and 21 again.
+		let expected = (1..=9).chain(6..=22).chain([21]).collect::<Vec<_>>();
+		assert_eq!(store.update_reads(), expected);
+	}
+
+	#[test]
+	fn fails_if_a_missing_update_can_not_be_read_again() {
+		let store = TestStore::new(Duration::from_millis(5));
+		let cfgs = make_channels(&store, 1, 4, false, MAX_PENDING_UPDATES);
+		store.late.lock().unwrap().insert(6.to_string());
+		store.failing.lock().unwrap().insert(6.to_string());
+		let err = read_ahead(&store, &cfgs[0]).err().unwrap();
+		assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+	}
+
+	#[test]
 	fn a_failed_read_fails_the_whole_read() {
 		for failing in [1, 2, 6, 9, 10, 20] {
 			let store = TestStore::new(Duration::from_millis(5));
@@ -508,7 +621,9 @@ mod tests {
 		let cfgs = make_channels(&store, 3, 2, false, MAX_PENDING_UPDATES);
 		let (one_by_one, ahead) = assert_same_monitors(&store, &cfgs[0]);
 		assert_eq!(one_by_one, [1..=11, 1..=11, 1..=11].into_iter().flatten().collect::<Vec<_>>());
-		assert_eq!(ahead, [1..=17, 1..=17, 1..=17].into_iter().flatten().collect::<Vec<_>>());
+		// The missing one is read again at the end of each.
+		let expected = [1..=17, 11..=11, 1..=17, 11..=11, 1..=17, 11..=11];
+		assert_eq!(ahead, expected.into_iter().flatten().collect::<Vec<_>>());
 	}
 
 	#[test]
