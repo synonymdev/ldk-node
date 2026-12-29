@@ -9,6 +9,7 @@
 
 pub(crate) mod lnurl_auth_jwt;
 pub(crate) mod local_graph_store;
+pub(crate) mod monitor_read_ahead;
 pub mod sqlite_store;
 #[cfg(test)]
 pub(crate) mod test_utils;

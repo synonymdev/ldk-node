@@ -25,6 +25,7 @@ use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_writeable_tlv_based_enum, log_error, log_warn};
 use prost::Message;
 use rand::RngCore;
+use tokio_util::task::AbortOnDropHandle;
 use vss_client::client::VssClient;
 use vss_client::error::VssError;
 use vss_client::headers::VssHeaderProvider;
@@ -541,7 +542,8 @@ impl KVStore for VssStore {
 					.read_internal(&inner.client, primary_namespace, secondary_namespace, key)
 					.await
 			});
-			task.await.map_err(|e| {
+			// Asks the request and its retries to end if the caller stops waiting for them.
+			AbortOnDropHandle::new(task).await.map_err(|e| {
 				io::Error::new(io::ErrorKind::Other, format!("VSS runtime task failed: {}", e))
 			})?
 		})
@@ -1686,7 +1688,7 @@ mod tests {
 mod connection_tests {
 	use std::io::{BufRead, BufReader, Read, Write};
 	use std::net::TcpListener;
-	use std::sync::atomic::AtomicUsize;
+	use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 	use vss_client::headers::FixedHeaders;
 	use vss_client::types::{ErrorCode, ErrorResponse, ListKeyVersionsResponse};
@@ -1724,13 +1726,22 @@ mod connection_tests {
 		assert!(vss_auth_rejections() > before);
 	}
 
+	/// Lets the server fail every read from the moment `active` is set, and counts them.
+	#[derive(Default)]
+	struct ReadFailures {
+		active: AtomicBool,
+		count: AtomicUsize,
+	}
+
 	/// Serves an empty VSS store over plain HTTP and counts the connections it accepts.
 	fn serve_empty_store() -> (String, Arc<AtomicUsize>) {
-		serve_store(Duration::ZERO)
+		serve_store(Duration::ZERO, Arc::default())
 	}
 
 	/// Like [`serve_empty_store`], answering each write only after `write_delay`.
-	fn serve_store(write_delay: Duration) -> (String, Arc<AtomicUsize>) {
+	fn serve_store(
+		write_delay: Duration, read_failures: Arc<ReadFailures>,
+	) -> (String, Arc<AtomicUsize>) {
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}", listener.local_addr().unwrap());
 		let connections = Arc::new(AtomicUsize::new(0));
@@ -1739,13 +1750,16 @@ mod connection_tests {
 			for stream in listener.incoming() {
 				let stream = stream.unwrap();
 				counted.fetch_add(1, Ordering::SeqCst);
-				std::thread::spawn(move || serve_connection(stream, write_delay));
+				let read_failures = Arc::clone(&read_failures);
+				std::thread::spawn(move || serve_connection(stream, write_delay, &read_failures));
 			}
 		});
 		(url, connections)
 	}
 
-	fn serve_connection(stream: std::net::TcpStream, write_delay: Duration) {
+	fn serve_connection(
+		stream: std::net::TcpStream, write_delay: Duration, read_failures: &ReadFailures,
+	) {
 		let mut reader = BufReader::new(stream.try_clone().unwrap());
 		let mut stream = stream;
 		loop {
@@ -1769,7 +1783,15 @@ mod connection_tests {
 			let mut body = vec![0; content_length];
 			reader.read_exact(&mut body).unwrap();
 
-			let (status, response) = if request_line.contains("/getObject") {
+			let reads = request_line.contains("/getObject");
+			let (status, response) = if reads && read_failures.active.load(Ordering::SeqCst) {
+				read_failures.count.fetch_add(1, Ordering::SeqCst);
+				let error = ErrorResponse {
+					error_code: ErrorCode::InternalServerException.into(),
+					message: String::new(),
+				};
+				("500 Internal Server Error", error.encode_to_vec())
+			} else if reads {
 				let error = ErrorResponse {
 					error_code: ErrorCode::NoSuchKeyException.into(),
 					message: String::new(),
@@ -1811,12 +1833,41 @@ mod connection_tests {
 		assert_eq!(connections.load(Ordering::SeqCst), 1);
 	}
 
+	#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+	async fn dropping_a_read_ends_its_retries() {
+		let read_failures = Arc::new(ReadFailures::default());
+		let (url, _) = serve_store(Duration::ZERO, Arc::clone(&read_failures));
+		let mut vss_seed = [0u8; 32];
+		rand::rng().fill_bytes(&mut vss_seed);
+		let headers = Arc::new(FixedHeaders::new(HashMap::new()));
+		let logger = Arc::new(Logger::new_log_facade());
+		let store = VssStore::new(url, "store".to_string(), vss_seed, headers, logger).unwrap();
+
+		read_failures.active.store(true, Ordering::SeqCst);
+		let retried = async {
+			while read_failures.count.load(Ordering::SeqCst) < 3 {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		};
+		tokio::select! {
+			res = KVStore::read(&store, "monitors", "", "monitor") => panic!("read ended: {res:?}"),
+			_ = retried => {},
+			_ = tokio::time::sleep(Duration::from_secs(10)) => panic!("read was not retried"),
+		}
+
+		// A request that was under way may still arrive, but nothing follows it.
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		let count = read_failures.count.load(Ordering::SeqCst);
+		tokio::time::sleep(Duration::from_secs(2)).await;
+		assert_eq!(read_failures.count.load(Ordering::SeqCst), count);
+	}
+
 	// A sync call made from async code on a caller thread, e.g. a node metrics write while
 	// `Node::sync_wallets` blocks on its passes, must not swallow the wakeup of a future it runs
 	// next to, which would then never be polled again.
 	#[test]
 	fn sync_call_keeps_the_wakeups_of_the_futures_beside_it() {
-		let (url, _) = serve_store(Duration::from_millis(300));
+		let (url, _) = serve_store(Duration::from_millis(300), Arc::default());
 		let mut vss_seed = [0u8; 32];
 		rand::rng().fill_bytes(&mut vss_seed);
 		let headers = Arc::new(FixedHeaders::new(HashMap::new()));
