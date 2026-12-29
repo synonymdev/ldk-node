@@ -34,7 +34,7 @@ use lightning::routing::scoring::{
 };
 use lightning::sign::{EntropySource, InMemorySigner, NodeSigner, SignerProvider};
 use lightning::util::persist::{
-	KVStore, KVStoreSync, CHANNEL_MANAGER_PERSISTENCE_KEY,
+	KVStore, KVStoreSync, MonitorUpdatingPersister, CHANNEL_MANAGER_PERSISTENCE_KEY,
 	CHANNEL_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MANAGER_PERSISTENCE_SECONDARY_NAMESPACE,
 	CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE, CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
 	OUTPUT_SWEEPER_PERSISTENCE_KEY, OUTPUT_SWEEPER_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -61,6 +61,7 @@ use crate::fee_estimator::OnchainFeeEstimator;
 use crate::gossip::GossipSource;
 use crate::io::lnurl_auth_jwt::KeyDomainLnurlAuthProvider;
 use crate::io::local_graph_store::read_local_graph_cache;
+use crate::io::monitor_read_ahead::MonitorReadAheadStore;
 use crate::io::sqlite_store::SqliteStore;
 use crate::io::utils::{
 	read_network_graph, read_node_metrics, read_payments_async, write_node_metrics,
@@ -2220,14 +2221,28 @@ fn build_with_store_internal(
 
 	// Read channel monitors and scorer data in parallel
 	let (monitors_result, scorer_data_res) = {
-		let persister_clone = Arc::clone(&persister);
+		// A persister of its own, so that only this read goes through the read-ahead store.
+		let read_ahead_store = MonitorReadAheadStore::new(
+			Arc::clone(&kv_store),
+			runtime.handle().clone(),
+			PERSISTER_MAX_PENDING_UPDATES,
+		);
+		let monitor_reader = MonitorUpdatingPersister::new(
+			Arc::new(read_ahead_store),
+			Arc::clone(&logger),
+			PERSISTER_MAX_PENDING_UPDATES,
+			Arc::clone(&keys_manager),
+			Arc::clone(&keys_manager),
+			Arc::clone(&tx_broadcaster),
+			Arc::clone(&fee_estimator),
+		);
 		let store1 = Arc::clone(&kv_store);
 
 		runtime.block_on(async {
 			tokio::join!(
 				// Task 1: read channel monitors (blocking)
 				tokio::task::spawn_blocking(move || {
-					persister_clone.read_all_channel_monitors_with_updates()
+					monitor_reader.read_all_channel_monitors_with_updates()
 				}),
 				// Task 2: read scorer (async)
 				KVStore::read(
