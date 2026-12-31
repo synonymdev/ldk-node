@@ -2701,19 +2701,19 @@ fn build_with_store_internal(
 		.write()
 		.unwrap()
 		.payments_stored_after_sending(|| payment_store.pending_sent_by_hash());
-	for payment_id in recent_payments
-		.map(|payments| payment_store.reconcile_sent(payments, &unproven_payments))
-		.unwrap_or_default()
-	{
-		log_info!(logger, "Payment with ID {} failed or never went out.", payment_id);
-		let event = Event::PaymentFailed {
-			payment_id: Some(payment_id),
-			payment_hash: Some(PaymentHash(payment_id.0)),
-			reason: None,
-		};
-		if let Err(e) = runtime.block_on(event_queue.add_event(event)) {
-			log_error!(logger, "Failed to push to event queue: {}", e);
-		}
+	if let Some(recent_payments) = recent_payments {
+		payment_store.reconcile_sent(recent_payments, &unproven_payments, |payment_id| {
+			log_info!(logger, "Payment with ID {} failed or never went out.", payment_id);
+			let event = Event::PaymentFailed {
+				payment_id: Some(payment_id),
+				payment_hash: Some(PaymentHash(payment_id.0)),
+				reason: None,
+			};
+			runtime.block_on(event_queue.add_event(event)).map_err(|e| {
+				log_error!(logger, "Failed to push to event queue: {}", e);
+				e
+			})
+		});
 	}
 
 	// Process peer_store result

@@ -106,7 +106,15 @@ impl Bolt11Payment {
 			return Err(Error::NotRunning);
 		}
 
-		self.send_inner(maybe_deref(invoice), None, route_parameters)
+		let invoice = maybe_deref(invoice);
+		if invoice.amount_milli_satoshis().is_none() {
+			log_error!(self.logger,
+				"Failed to send payment due to the given invoice being \"zero-amount\". Please use send_using_amount instead."
+			);
+			return Err(Error::InvalidInvoice);
+		}
+
+		self.send_inner(invoice, None, route_parameters)
 	}
 
 	/// Send a payment given an invoice and an amount in millisatoshis.
@@ -201,16 +209,10 @@ impl Bolt11Payment {
 					Ok(())
 				},
 				Err(Bolt11PaymentError::InvalidAmount) => {
-					if amount_msat.is_some() {
-						log_error!(
-							self.logger,
-							"Failed to send payment due to amount given being insufficient."
-						);
-					} else {
-						log_error!(self.logger,
-							"Failed to send payment due to the given invoice being \"zero-amount\". Please use send_using_amount instead."
-						);
-					}
+					log_error!(
+						self.logger,
+						"Failed to send payment due to amount given being insufficient."
+					);
 					Err(NotSent::Refused(Error::InvalidInvoice))
 				},
 				Err(Bolt11PaymentError::SendingFailed(e)) => {

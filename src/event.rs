@@ -1856,7 +1856,8 @@ where
 				};
 				match self.payment_store.record_result(&update, None) {
 					Ok(DataStoreUpdateResult::Updated | DataStoreUpdateResult::NotFound) => {
-						// Payment was newly updated to Failed or isn't known - emit PaymentFailed event
+						// Payment was newly updated to Failed or isn't known - emit PaymentFailed event.
+						// It isn't a probe, for which LDK only tells of ProbeFailed.
 						let event = Event::PaymentFailed {
 							payment_id: Some(payment_id),
 							payment_hash,

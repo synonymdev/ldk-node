@@ -351,19 +351,18 @@ where
 			return Err(Error::DuplicatePayment);
 		}
 
-		// Its result may be stored before `send` returns, so nothing is written after a success.
+		// A result may be stored before `send` returns, also after a refusal if LDK already had the
+		// payment. So nothing is written after a success, and only the entry from above is replaced.
 		match send() {
 			Ok(()) => Ok(id),
 			Err(NotSent::Refused(e)) => {
 				// The store logs a failed write, after which `reconcile_sent` puts the entry right.
-				let _ = match earlier {
-					Some(earlier) => self.insert(earlier).map(|_| ()),
-					None => self.remove(&id),
-				};
+				let _ = self.replace_unchanged(&payment, earlier);
 				Err(e)
 			},
 			Err(NotSent::Failed(e)) => {
-				self.insert(PaymentDetails { status: PaymentStatus::Failed, ..payment })?;
+				let failed = PaymentDetails { status: PaymentStatus::Failed, ..payment.clone() };
+				self.replace_unchanged(&payment, Some(failed))?;
 				Err(e)
 			},
 		}
@@ -376,23 +375,18 @@ where
 	pub(crate) fn record_result(
 		&self, result: &PaymentDetailsUpdate, amount_msat: Option<u64>,
 	) -> Result<DataStoreUpdateResult, Error> {
-		if result.status == Some(PaymentStatus::Failed)
-			&& self.get(&result.id).map_or(false, |p| p.status == PaymentStatus::Succeeded)
-		{
+		self.update_or_create(
+			result,
 			// LDK may tell of a failure after a success, which then has to be ignored.
-			return Ok(DataStoreUpdateResult::Unchanged);
-		}
-
-		let updated = self.update(result)?;
-		if updated != DataStoreUpdateResult::NotFound
-			|| result.hash != Some(Some(PaymentHash(result.id.0)))
-		{
-			return Ok(updated);
-		}
-		let mut payment = sent_by_hash(result.id, amount_msat);
-		payment.update(result);
-		self.insert(payment)?;
-		Ok(DataStoreUpdateResult::Updated)
+			|stored| {
+				result.status == Some(PaymentStatus::Failed)
+					&& stored.status == PaymentStatus::Succeeded
+			},
+			|| {
+				(result.hash == Some(Some(PaymentHash(result.id.0))))
+					.then(|| sent_by_hash(result.id, amount_msat))
+			},
+		)
 	}
 
 	/// The outbound payments without a result whose ID is their payment hash.
@@ -412,15 +406,18 @@ where
 
 	/// Puts the outbound payments right after a restart, when LDK and the store may each know of one
 	/// that the other doesn't. `recent_payments` are those of a `ChannelManager` that was read from the
-	/// store and handled no event since. Returns the payments that turn out to have failed.
+	/// store and handled no event since. Payments that turn out to have failed are given to
+	/// `tell_failed` before their entry says so. If telling fails, the entry stays pending, so that
+	/// the next restart repeats it.
 	///
 	/// LDK lists a payment, also one that only the monitor of a channel still knows of, until its
-	/// success was handled or it failed. As every payment is stored before LDK gets it, one that is
-	/// pending here and not listed never went out, or failed. This doesn't hold for the `unproven`
-	/// ones, which stay as they are.
-	pub(crate) fn reconcile_sent(
+	/// `PaymentSent` was handled or it failed. The monitor doesn't drop a settled one before that
+	/// either. As every payment is stored before LDK gets it, one that is pending here and not listed
+	/// never went out, or failed. This doesn't hold for the `unproven` ones, which stay as they are.
+	pub(crate) fn reconcile_sent<F: FnMut(PaymentId) -> Result<(), Error>>(
 		&self, recent_payments: Vec<RecentPaymentDetails>, unproven: &[PaymentId],
-	) -> Vec<PaymentId> {
+		mut tell_failed: F,
+	) {
 		let mut listed = HashSet::new();
 		for payment in recent_payments {
 			let (id, hash, amount_msat) = match payment {
@@ -444,17 +441,17 @@ where
 			}
 		}
 
-		self.pending_sent_by_hash()
-			.into_iter()
-			.filter(|id| !listed.contains(id) && !unproven.contains(id))
-			.filter(|id| {
-				let failed = PaymentDetailsUpdate {
-					status: Some(PaymentStatus::Failed),
-					..PaymentDetailsUpdate::new(*id)
-				};
-				self.update(&failed) == Ok(DataStoreUpdateResult::Updated)
-			})
-			.collect()
+		for id in self.pending_sent_by_hash() {
+			if listed.contains(&id) || unproven.contains(&id) || tell_failed(id).is_err() {
+				continue;
+			}
+			let failed = PaymentDetailsUpdate {
+				status: Some(PaymentStatus::Failed),
+				..PaymentDetailsUpdate::new(id)
+			};
+			// A failed write is logged, and the next restart tells it again.
+			let _ = self.update(&failed);
+		}
 	}
 }
 
@@ -888,6 +885,34 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn result_that_comes_before_the_refusal_of_a_payment_stays() {
+		let earlier = sent_payment(1, PaymentStatus::Failed);
+		for stored in [None, Some(earlier)] {
+			for not_sent in [
+				NotSent::Refused(Error::DuplicatePayment),
+				NotSent::Failed(Error::PaymentSendingFailed),
+			] {
+				let store = payment_store(
+					stored.clone().into_iter().collect(),
+					Arc::new(InMemoryStore::new()),
+				);
+				let id = PaymentId([1; 32]);
+				let paid = result(id, PaymentHash(id.0), PaymentStatus::Succeeded);
+
+				let res = store.insert_and_send(sent_payment(1, PaymentStatus::Pending), || {
+					store.record_result(&paid, Some(1_000)).unwrap();
+					Err(not_sent)
+				});
+
+				assert!(res.is_err());
+				let payment = store.get(&id).unwrap();
+				assert_eq!(PaymentStatus::Succeeded, payment.status);
+				assert!(matches!(payment.kind, PaymentKind::Bolt11 { preimage: Some(_), .. }));
+			}
+		}
+	}
+
 	fn result(id: PaymentId, hash: PaymentHash, status: PaymentStatus) -> PaymentDetailsUpdate {
 		let preimage =
 			(status == PaymentStatus::Succeeded).then_some(Some(PaymentPreimage([7; 32])));
@@ -968,7 +993,7 @@ mod tests {
 			RecentPaymentDetails::AwaitingInvoice { payment_id: PaymentId([6; 32]) },
 		];
 
-		assert!(store.reconcile_sent(recent_payments, &[]).is_empty());
+		store.reconcile_sent(recent_payments, &[], |id| panic!("Payment {} failed", id));
 
 		assert_eq!(Some(known), store.get(&PaymentId([1; 32])));
 		let added = store.get(&PaymentId([2; 32])).unwrap();
@@ -1020,7 +1045,11 @@ mod tests {
 			},
 		];
 
-		let failed = store.reconcile_sent(recent_payments, &[PaymentId([2; 32])]);
+		let mut failed = Vec::new();
+		store.reconcile_sent(recent_payments, &[PaymentId([2; 32])], |id| {
+			failed.push(id);
+			Ok(())
+		});
 
 		assert_eq!(vec![PaymentId([1; 32])], failed);
 		assert_eq!(Some(PaymentStatus::Failed), status(&store, 1));
@@ -1028,6 +1057,28 @@ mod tests {
 			assert_eq!(Some(PaymentStatus::Pending), status(&store, id), "Payment {}", id);
 		}
 		assert_eq!(Some(PaymentStatus::Succeeded), status(&store, 7));
+	}
+
+	#[test]
+	fn payment_counts_as_failed_only_once_that_was_told() {
+		let store = payment_store(
+			vec![sent_payment(1, PaymentStatus::Pending)],
+			Arc::new(InMemoryStore::new()),
+		);
+		let mut told = 0;
+		for (telling, expected) in [
+			(Err(Error::PersistenceFailed), PaymentStatus::Pending),
+			(Ok(()), PaymentStatus::Failed),
+			(Ok(()), PaymentStatus::Failed),
+		] {
+			store.reconcile_sent(Vec::new(), &[], |_| {
+				assert_eq!(Some(PaymentStatus::Pending), status(&store, 1));
+				told += 1;
+				telling
+			});
+			assert_eq!(Some(expected), status(&store, 1));
+		}
+		assert_eq!(2, told);
 	}
 
 	/// We refactored `PaymentDetails` to hold a payment id and moved some required fields into
