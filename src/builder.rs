@@ -45,6 +45,7 @@ use lightning::util::ser::ReadableArgs;
 use lightning::util::sweep::OutputSweeper;
 use lightning::{log_info, log_trace, log_warn};
 use lightning_persister::fs_store::FilesystemStore;
+use lightning_types::payment::PaymentHash;
 use vss_client::headers::{FixedHeaders, LnurlAuthToJwtProvider, VssHeaderProvider};
 
 use crate::chain::ChainSource;
@@ -56,7 +57,7 @@ use crate::config::{
 	DEFAULT_LOG_LEVEL, MAX_ONCHAIN_WALLET_ACCOUNT_INDEX, WALLET_KEYS_SEED_LEN,
 };
 use crate::connection::ConnectionManager;
-use crate::event::EventQueue;
+use crate::event::{Event, EventQueue};
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::gossip::GossipSource;
 use crate::io::lnurl_auth_jwt::KeyDomainLnurlAuthProvider;
@@ -2366,6 +2367,7 @@ fn build_with_store_internal(
 		Arc::new(MessageRouter::new(Arc::clone(&network_graph), Arc::clone(&keys_manager)));
 
 	// Initialize the ChannelManager
+	let mut recent_payments = None;
 	let channel_manager = {
 		if let Ok(res) = KVStoreSync::read(
 			&*kv_store,
@@ -2404,6 +2406,7 @@ fn build_with_store_internal(
 						BuildError::ReadFailed
 					}
 				})?;
+			recent_payments = Some(channel_manager.list_recent_payments());
 			channel_manager
 		} else {
 			// We're starting a fresh node.
@@ -2692,6 +2695,26 @@ fn build_with_store_internal(
 			}
 		},
 	};
+
+	// Match the outbound payments of LDK and the payment store, before any event is handled
+	let unproven_payments = node_metrics
+		.write()
+		.unwrap()
+		.payments_stored_after_sending(|| payment_store.pending_sent_by_hash());
+	for payment_id in recent_payments
+		.map(|payments| payment_store.reconcile_sent(payments, &unproven_payments))
+		.unwrap_or_default()
+	{
+		log_info!(logger, "Payment with ID {} failed or never went out.", payment_id);
+		let event = Event::PaymentFailed {
+			payment_id: Some(payment_id),
+			payment_hash: Some(PaymentHash(payment_id.0)),
+			reason: None,
+		};
+		if let Err(e) = runtime.block_on(event_queue.add_event(event)) {
+			log_error!(logger, "Failed to push to event queue: {}", e);
+		}
+	}
 
 	// Process peer_store result
 	let peer_store = match peer_store_res {

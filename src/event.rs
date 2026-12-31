@@ -1770,6 +1770,7 @@ where
 				payment_id,
 				payment_preimage,
 				payment_hash,
+				amount_msat,
 				fee_paid_msat,
 				..
 			} => {
@@ -1788,24 +1789,28 @@ where
 					..PaymentDetailsUpdate::new(payment_id)
 				};
 
-				match self.payment_store.update(&update) {
-					Ok(DataStoreUpdateResult::Updated) => {
-						// Payment was newly updated - emit PaymentSuccessful event
-						self.payment_store.get(&payment_id).map(|payment| {
-							log_info!(
-								self.logger,
-								"Successfully sent payment of {}msat{} from \
-								payment hash {:?} with preimage {:?}",
-								payment.amount_msat.unwrap(),
-								if let Some(fee) = fee_paid_msat {
-									format!(" (fee {} msat)", fee)
-								} else {
-									"".to_string()
-								},
-								hex_utils::to_string(&payment_hash.0),
-								hex_utils::to_string(&payment_preimage.0)
-							);
-						});
+				match self.payment_store.record_result(&update, amount_msat) {
+					Ok(DataStoreUpdateResult::Updated | DataStoreUpdateResult::NotFound) => {
+						// Payment was newly updated or isn't known - emit PaymentSuccessful event
+						let amount_msat = self
+							.payment_store
+							.get(&payment_id)
+							.and_then(|payment| payment.amount_msat)
+							.or(amount_msat);
+						log_info!(
+							self.logger,
+							"Successfully sent payment of {}{} from \
+							payment hash {:?} with preimage {:?}",
+							amount_msat
+								.map_or("unknown amount".to_string(), |a| format!("{}msat", a)),
+							if let Some(fee) = fee_paid_msat {
+								format!(" (fee {} msat)", fee)
+							} else {
+								"".to_string()
+							},
+							hex_utils::to_string(&payment_hash.0),
+							hex_utils::to_string(&payment_preimage.0)
+						);
 						let event = Event::PaymentSuccessful {
 							payment_id: Some(payment_id),
 							payment_hash,
@@ -1830,14 +1835,6 @@ where
 						);
 						return Ok(());
 					},
-					Ok(DataStoreUpdateResult::NotFound) => {
-						log_error!(
-							self.logger,
-							"Sent payment with ID {} couldn't be found in store",
-							payment_id,
-						);
-						return Ok(());
-					},
 					Err(e) => {
 						log_error!(self.logger, "Failed to access payment store: {}", e);
 						return Err(ReplayEvent());
@@ -1857,9 +1854,9 @@ where
 					status: Some(PaymentStatus::Failed),
 					..PaymentDetailsUpdate::new(payment_id)
 				};
-				match self.payment_store.update(&update) {
-					Ok(DataStoreUpdateResult::Updated) => {
-						// Payment was newly updated to Failed - emit PaymentFailed event
+				match self.payment_store.record_result(&update, None) {
+					Ok(DataStoreUpdateResult::Updated | DataStoreUpdateResult::NotFound) => {
+						// Payment was newly updated to Failed or isn't known - emit PaymentFailed event
 						let event = Event::PaymentFailed {
 							payment_id: Some(payment_id),
 							payment_hash,
@@ -1874,18 +1871,10 @@ where
 						};
 					},
 					Ok(DataStoreUpdateResult::Unchanged) => {
-						// Payment was already Failed - this is a replayed event
+						// Payment was already Failed or Succeeded - this event tells nothing new
 						log_debug!(
 							self.logger,
-							"Skipping duplicate PaymentFailed event for already-failed payment {}",
-							payment_id,
-						);
-						return Ok(());
-					},
-					Ok(DataStoreUpdateResult::NotFound) => {
-						log_error!(
-							self.logger,
-							"Failed payment with ID {} couldn't be found in store",
+							"Skipping PaymentFailed event for already-ended payment {}",
 							payment_id,
 						);
 						return Ok(());

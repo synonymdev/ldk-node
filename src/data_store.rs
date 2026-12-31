@@ -72,6 +72,22 @@ where
 		Ok(updated)
 	}
 
+	/// Inserts `object` unless `keep` holds for the object already stored under its ID. Returns
+	/// whether it was inserted, and what was stored before.
+	pub(crate) fn insert_unless<F: FnOnce(&SO) -> bool>(
+		&self, object: SO, keep: F,
+	) -> Result<(bool, Option<SO>), Error> {
+		let mut locked_objects = self.objects.lock().unwrap();
+
+		let stored = locked_objects.get(&object.id()).cloned();
+		if stored.as_ref().map_or(false, keep) {
+			return Ok((false, stored));
+		}
+		self.persist(&object)?;
+		locked_objects.insert(object.id(), object);
+		Ok((true, stored))
+	}
+
 	pub(crate) fn insert_or_update(&self, object: SO) -> Result<bool, Error> {
 		let mut locked_objects = self.objects.lock().unwrap();
 
@@ -130,9 +146,12 @@ where
 		let mut locked_objects = self.objects.lock().unwrap();
 
 		if let Some(object) = locked_objects.get_mut(&update.id()) {
-			let updated = object.update(update);
+			// Only changed once it is persisted, so that a failed update can be repeated.
+			let mut updated_object = object.clone();
+			let updated = updated_object.update(update);
 			if updated {
-				self.persist(&object)?;
+				self.persist(&updated_object)?;
+				*object = updated_object;
 				Ok(DataStoreUpdateResult::Updated)
 			} else {
 				Ok(DataStoreUpdateResult::Unchanged)
@@ -323,5 +342,31 @@ mod tests {
 		assert_eq!(Err(Error::PersistenceFailed), data_store.insert_or_update(new_object));
 		assert_eq!(None, data_store.get(&new_id));
 		assert_eq!(Err(Error::PersistenceFailed), data_store.insert_or_update(new_object));
+	}
+
+	#[test]
+	fn update_and_insert_unless_change_nothing_after_write_failure() {
+		let store: Arc<DynStore> = Arc::new(TestStore::new(true));
+		let logger = Arc::new(TestLogger::new());
+		let id = TestObjectId { id: [42u8; 4] };
+		let original = TestObject { id, data: [1u8; 3] };
+		let data_store = DataStore::new(
+			vec![original],
+			"datastore_retry_primary".to_string(),
+			"datastore_retry_secondary".to_string(),
+			store,
+			logger,
+		);
+
+		let update = TestObjectUpdate { id, data: [2u8; 3] };
+		for _ in 0..2 {
+			assert_eq!(Err(Error::PersistenceFailed), data_store.update(&update));
+			assert_eq!(Some(original), data_store.get(&id));
+		}
+
+		let new_object = TestObject { id, data: [3u8; 3] };
+		assert_eq!(Err(Error::PersistenceFailed), data_store.insert_unless(new_object, |_| false));
+		assert_eq!(Some(original), data_store.get(&id));
+		assert_eq!(Ok((false, Some(original))), data_store.insert_unless(new_object, |_| true));
 	}
 }

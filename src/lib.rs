@@ -2552,6 +2552,12 @@ pub(crate) struct NodeMetrics {
 	last_known_total_lightning_balance_sats: Option<u64>,
 	/// Sync timestamps for account-0 monitored address types (TLV type 18).
 	monitored_wallet_sync_timestamps: Vec<(AddressType, u64)>,
+	/// Whether every payment was stored before it was sent since `payments_stored_after_sending`
+	/// was set.
+	stores_payments_before_sending: bool,
+	/// The outbound payments pending at that time. The version that made them could miss their
+	/// result.
+	payments_stored_after_sending: Vec<PaymentId>,
 }
 
 impl Default for NodeMetrics {
@@ -2568,11 +2574,25 @@ impl Default for NodeMetrics {
 			last_known_total_onchain_balance_sats: None,
 			last_known_total_lightning_balance_sats: None,
 			monitored_wallet_sync_timestamps: Vec::new(),
+			stores_payments_before_sending: false,
+			payments_stored_after_sending: Vec::new(),
 		}
 	}
 }
 
 impl NodeMetrics {
+	/// The outbound payments of a version that stored one only after sending it, given those `pending`
+	/// now. They are saved with the next write of the metrics.
+	pub(crate) fn payments_stored_after_sending<F: FnOnce() -> Vec<PaymentId>>(
+		&mut self, pending: F,
+	) -> Vec<PaymentId> {
+		if !self.stores_payments_before_sending {
+			self.stores_payments_before_sending = true;
+			self.payments_stored_after_sending = pending();
+		}
+		self.payments_stored_after_sending.clone()
+	}
+
 	pub(crate) fn get_wallet_sync_timestamp(
 		&self, wallet_account: OnchainWalletAccount,
 	) -> Option<u64> {
@@ -2616,6 +2636,9 @@ impl_writeable_tlv_based!(NodeMetrics, {
 	(14, last_known_total_onchain_balance_sats, option),
 	(16, last_known_total_lightning_balance_sats, option),
 	(18, monitored_wallet_sync_timestamps, optional_vec),
+	// Odd, so an earlier version drops them, and its payments don't count as stored before sending.
+	(19, stores_payments_before_sending, (default_value, false)),
+	(21, payments_stored_after_sending, optional_vec),
 });
 
 // Check if balances have changed and emit BalanceChanged event if so.
@@ -2719,6 +2742,7 @@ mod tests {
 	use bitcoin::Network;
 	use lightning::io;
 	use lightning::util::persist::{KVStore, KVStoreSync};
+	use lightning::util::ser::{Readable, Writeable};
 
 	use super::*;
 	use crate::builder::NodeBuilder;
@@ -3147,5 +3171,17 @@ mod tests {
 		clearer.await.unwrap();
 		assert_eq!(peer_store.get_peer(&node_id), Some(peer_info));
 		assert!(!exclusions.contains(&node_id).await);
+	}
+
+	#[test]
+	fn payments_stored_after_sending_are_those_pending_at_the_first_run() {
+		let read = |metrics: &NodeMetrics| NodeMetrics::read(&mut &metrics.encode()[..]).unwrap();
+		let (first, later) = (PaymentId([1; 32]), PaymentId([2; 32]));
+
+		let mut metrics = read(&NodeMetrics::default());
+		assert_eq!(metrics.payments_stored_after_sending(|| vec![first]), vec![first]);
+
+		let mut metrics = read(&metrics);
+		assert_eq!(metrics.payments_stored_after_sending(|| vec![first, later]), vec![first]);
 	}
 }
