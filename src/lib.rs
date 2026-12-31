@@ -3201,6 +3201,8 @@ mod tests {
 		let config = Config { network: Network::Regtest, ..Config::default() };
 		let mut builder = NodeBuilder::from_config(config);
 		builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+		// Without peer-to-peer gossip, whose setup writes the metrics too.
+		builder.set_gossip_source_rgs("http://127.0.0.1:1".to_string());
 		builder.set_entropy_seed_bytes([42u8; 64]);
 		builder.set_log_facade_logger();
 		let store = Arc::new(FailNextWriteStore::new());

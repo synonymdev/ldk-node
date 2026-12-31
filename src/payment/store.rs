@@ -375,7 +375,8 @@ where
 	/// that one [`DataStoreUpdateResult::NotFound`] is returned.
 	///
 	/// LDK may repeat a result after a restart, and one that is stored already isn't told again. So if
-	/// telling fails, the entry goes back to what it was, and the repeated result is told then.
+	/// telling fails, the entry goes back to what it was, and the repeated result is told then. Only a
+	/// failure whose entry can't go back isn't repeated, as that would end a newer try of the payment.
 	pub(crate) async fn record_result<F: Future<Output = Result<(), Error>>>(
 		&self, result: &PaymentDetailsUpdate, amount_msat: Option<u64>, tell: F,
 	) -> Result<DataStoreUpdateResult, Error> {
@@ -397,9 +398,12 @@ where
 			return Ok(res);
 		}
 		if let Err(e) = tell.await {
-			if let Some(recorded) = recorded {
-				// The store logs a failed write, after which the entry keeps the result.
-				let _ = self.replace_unchanged(&recorded, earlier);
+			// The store logs a failed write, after which the entry keeps the result.
+			let is_put_back = recorded
+				.map_or(Ok(true), |recorded| self.replace_unchanged(&recorded, earlier))
+				.unwrap_or(false);
+			if !is_put_back && result.status == Some(PaymentStatus::Failed) {
+				return Ok(DataStoreUpdateResult::Unchanged);
 			}
 			return Err(e);
 		}
@@ -834,6 +838,10 @@ mod tests {
 		store.get(&PaymentId([id; 32])).map(|payment| payment.status)
 	}
 
+	fn block_on<F: Future>(future: F) -> F::Output {
+		tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
+	}
+
 	// Also returns whether the result was told, which ends as `telling` says.
 	fn record_and_tell(
 		store: &TestPaymentStore, result: &PaymentDetailsUpdate, amount_msat: Option<u64>,
@@ -844,8 +852,7 @@ mod tests {
 			is_told = true;
 			telling
 		};
-		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-		let res = runtime.block_on(store.record_result(result, amount_msat, tell));
+		let res = block_on(store.record_result(result, amount_msat, tell));
 		(res, is_told)
 	}
 
@@ -1011,6 +1018,29 @@ mod tests {
 				assert_eq!((Ok(DataStoreUpdateResult::Unchanged), false), res);
 				assert_eq!(Some(ended), status(&store, 1));
 			}
+		}
+	}
+
+	#[test]
+	fn failure_that_could_not_be_told_is_not_repeated_onto_a_newer_try() {
+		let id = PaymentId([1; 32]);
+		let newer =
+			PaymentDetails { fee_paid_msat: Some(42), ..sent_payment(1, PaymentStatus::Pending) };
+		for (ended, expected) in [
+			(PaymentStatus::Failed, Ok(DataStoreUpdateResult::Unchanged)),
+			(PaymentStatus::Succeeded, Err(Error::PersistenceFailed)),
+		] {
+			let store = payment_store(
+				vec![sent_payment(1, PaymentStatus::Pending)],
+				Arc::new(InMemoryStore::new()),
+			);
+			let tell = async {
+				store.insert(newer.clone()).unwrap();
+				Err(Error::PersistenceFailed)
+			};
+			let result = result(id, PaymentHash(id.0), ended);
+			assert_eq!(expected, block_on(store.record_result(&result, None, tell)));
+			assert_eq!(Some(newer.clone()), store.get(&id));
 		}
 	}
 

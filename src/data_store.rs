@@ -89,10 +89,10 @@ where
 	}
 
 	/// Stores `replacement` in place of `object`, or nothing if that is `None`. Does nothing if
-	/// something other than `object` is stored under its ID by now.
+	/// something other than `object` is stored under its ID by now. Returns whether it was replaced.
 	pub(crate) fn replace_unchanged(
 		&self, object: &SO, replacement: Option<SO>,
-	) -> Result<(), Error>
+	) -> Result<bool, Error>
 	where
 		SO: PartialEq,
 	{
@@ -100,7 +100,7 @@ where
 
 		let id = object.id();
 		if locked_objects.get(&id) != Some(object) {
-			return Ok(());
+			return Ok(false);
 		}
 		if let Some(replacement) = replacement {
 			self.persist(&replacement)?;
@@ -109,7 +109,7 @@ where
 			self.remove_persisted(&id)?;
 			locked_objects.remove(&id);
 		}
-		Ok(())
+		Ok(true)
 	}
 
 	pub(crate) fn insert_or_update(&self, object: SO) -> Result<bool, Error> {
@@ -430,13 +430,13 @@ mod tests {
 		);
 
 		for replacement in [Some(original), None] {
-			assert_eq!(Ok(()), data_store.replace_unchanged(&original, replacement));
+			assert_eq!(Ok(false), data_store.replace_unchanged(&original, replacement));
 			assert_eq!(Some(changed), data_store.get(&id));
 		}
 
-		assert_eq!(Ok(()), data_store.replace_unchanged(&changed, Some(original)));
+		assert_eq!(Ok(true), data_store.replace_unchanged(&changed, Some(original)));
 		assert_eq!(Some(original), data_store.get(&id));
-		assert_eq!(Ok(()), data_store.replace_unchanged(&original, None));
+		assert_eq!(Ok(true), data_store.replace_unchanged(&original, None));
 		assert_eq!(None, data_store.get(&id));
 	}
 }
