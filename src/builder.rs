@@ -2161,6 +2161,19 @@ fn build_with_store_internal(
 	));
 
 	if let Some(migration) = channel_data_migration {
+		// The payments stored here can be others than those of the migrated data, so they don't count as
+		// failed only because it lacks them.
+		let mut locked_node_metrics = node_metrics.write().unwrap();
+		if locked_node_metrics.stores_payments_before_sending {
+			locked_node_metrics.stores_payments_before_sending = false;
+			write_node_metrics(&*locked_node_metrics, Arc::clone(&kv_store), Arc::clone(&logger))
+				.map_err(|e| {
+				log_error!(logger, "Failed writing to store: {}", e);
+				BuildError::WriteFailed
+			})?;
+		}
+		drop(locked_node_metrics);
+
 		apply_channel_data_migration(migration, &kv_store, &*keys_manager, &logger, &runtime)?;
 	}
 
@@ -2697,10 +2710,19 @@ fn build_with_store_internal(
 	};
 
 	// Match the outbound payments of LDK and the payment store, before any event is handled
-	let unproven_payments = node_metrics
-		.write()
-		.unwrap()
-		.payments_stored_after_sending(|| payment_store.pending_sent_by_hash());
+	let unproven_payments = {
+		let mut locked_node_metrics = node_metrics.write().unwrap();
+		if locked_node_metrics
+			.note_payments_stored_after_sending(|| payment_store.pending_sent_by_hash())
+		{
+			write_node_metrics(&*locked_node_metrics, Arc::clone(&kv_store), Arc::clone(&logger))
+				.map_err(|e| {
+				log_error!(logger, "Failed writing to store: {}", e);
+				BuildError::WriteFailed
+			})?;
+		}
+		locked_node_metrics.payments_stored_after_sending.clone()
+	};
 	if let Some(recent_payments) = recent_payments {
 		payment_store.reconcile_sent(recent_payments, &unproven_payments, |payment_id| {
 			log_info!(logger, "Payment with ID {} failed or never went out.", payment_id);

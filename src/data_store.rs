@@ -151,31 +151,31 @@ where
 	}
 
 	pub(crate) fn update(&self, update: &SO::Update) -> Result<DataStoreUpdateResult, Error> {
-		self.update_or_create(update, |_| false, || None)
+		self.update_or_create(update, |_| false, || None).map(|(res, _)| res)
 	}
 
 	/// Updates the object stored under the ID of `update` unless `keep` holds for it. If there is
-	/// none, the one that `create` gives, if any, is updated and stored.
+	/// none, the one that `create` gives, if any, is updated and stored. Returns it if it changed.
 	pub(crate) fn update_or_create<K: FnOnce(&SO) -> bool, C: FnOnce() -> Option<SO>>(
 		&self, update: &SO::Update, keep: K, create: C,
-	) -> Result<DataStoreUpdateResult, Error> {
+	) -> Result<(DataStoreUpdateResult, Option<SO>), Error> {
 		let mut locked_objects = self.objects.lock().unwrap();
 
 		let stored = locked_objects.get(&update.id());
 		if stored.map_or(false, keep) {
-			return Ok(DataStoreUpdateResult::Unchanged);
+			return Ok((DataStoreUpdateResult::Unchanged, None));
 		}
 		let is_new = stored.is_none();
 		let Some(mut object) = stored.cloned().or_else(create) else {
-			return Ok(DataStoreUpdateResult::NotFound);
+			return Ok((DataStoreUpdateResult::NotFound, None));
 		};
 		if !object.update(update) && !is_new {
-			return Ok(DataStoreUpdateResult::Unchanged);
+			return Ok((DataStoreUpdateResult::Unchanged, None));
 		}
 		// Only changed once it is persisted, so that a failed update can be repeated.
 		self.persist(&object)?;
-		locked_objects.insert(update.id(), object);
-		Ok(DataStoreUpdateResult::Updated)
+		locked_objects.insert(update.id(), object.clone());
+		Ok((DataStoreUpdateResult::Updated, Some(object)))
 	}
 
 	pub(crate) fn list_filter<F: FnMut(&&SO) -> bool>(&self, f: F) -> Vec<SO> {

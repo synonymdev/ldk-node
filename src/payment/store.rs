@@ -6,6 +6,7 @@
 // accordance with one or both of these licenses.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::ops::Deref;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -368,17 +369,22 @@ where
 		}
 	}
 
-	/// Stores the result that LDK tells of a payment. One without an entry gets one if its ID is its
-	/// payment hash, as that of a BOLT 11 or spontaneous payment is, which LDK doesn't tell apart. Nor
-	/// does it tell which offer any other payment was for, so for that one
-	/// [`DataStoreUpdateResult::NotFound`] is returned.
-	pub(crate) fn record_result(
-		&self, result: &PaymentDetailsUpdate, amount_msat: Option<u64>,
+	/// Stores the result that LDK tells of a payment and then has `tell` queue its event. One without
+	/// an entry gets one if its ID is its payment hash, as that of a BOLT 11 or spontaneous payment is,
+	/// which LDK doesn't tell apart. Nor does it tell which offer any other payment was for, so for
+	/// that one [`DataStoreUpdateResult::NotFound`] is returned.
+	///
+	/// LDK may repeat a result after a restart, and one that is stored already isn't told again. So if
+	/// telling fails, the entry goes back to what it was, and the repeated result is told then.
+	pub(crate) async fn record_result<F: Future<Output = Result<(), Error>>>(
+		&self, result: &PaymentDetailsUpdate, amount_msat: Option<u64>, tell: F,
 	) -> Result<DataStoreUpdateResult, Error> {
-		self.update_or_create(
+		let mut earlier = None;
+		let (res, recorded) = self.update_or_create(
 			result,
 			// LDK may tell of a failure after a success, which then has to be ignored.
 			|stored| {
+				earlier = Some(stored.clone());
 				result.status == Some(PaymentStatus::Failed)
 					&& stored.status == PaymentStatus::Succeeded
 			},
@@ -386,7 +392,18 @@ where
 				(result.hash == Some(Some(PaymentHash(result.id.0))))
 					.then(|| sent_by_hash(result.id, amount_msat))
 			},
-		)
+		)?;
+		if res == DataStoreUpdateResult::Unchanged {
+			return Ok(res);
+		}
+		if let Err(e) = tell.await {
+			if let Some(recorded) = recorded {
+				// The store logs a failed write, after which the entry keeps the result.
+				let _ = self.replace_unchanged(&recorded, earlier);
+			}
+			return Err(e);
+		}
+		Ok(res)
 	}
 
 	/// The outbound payments without a result whose ID is their payment hash.
@@ -817,6 +834,27 @@ mod tests {
 		store.get(&PaymentId([id; 32])).map(|payment| payment.status)
 	}
 
+	// Also returns whether the result was told, which ends as `telling` says.
+	fn record_and_tell(
+		store: &TestPaymentStore, result: &PaymentDetailsUpdate, amount_msat: Option<u64>,
+		telling: Result<(), Error>,
+	) -> (Result<DataStoreUpdateResult, Error>, bool) {
+		let mut is_told = false;
+		let tell = async {
+			is_told = true;
+			telling
+		};
+		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+		let res = runtime.block_on(store.record_result(result, amount_msat, tell));
+		(res, is_told)
+	}
+
+	fn record_result(
+		store: &TestPaymentStore, result: &PaymentDetailsUpdate, amount_msat: Option<u64>,
+	) -> Result<DataStoreUpdateResult, Error> {
+		record_and_tell(store, result, amount_msat, Ok(())).0
+	}
+
 	#[test]
 	fn payment_is_stored_as_pending_before_it_is_sent() {
 		let store = payment_store(Vec::new(), Arc::new(InMemoryStore::new()));
@@ -901,7 +939,7 @@ mod tests {
 				let paid = result(id, PaymentHash(id.0), PaymentStatus::Succeeded);
 
 				let res = store.insert_and_send(sent_payment(1, PaymentStatus::Pending), || {
-					store.record_result(&paid, Some(1_000)).unwrap();
+					record_result(&store, &paid, Some(1_000)).unwrap();
 					Err(not_sent)
 				});
 
@@ -932,7 +970,7 @@ mod tests {
 			let id = PaymentId([1; 32]);
 			let result = result(id, PaymentHash(id.0), ended);
 
-			let res = store.record_result(&result, Some(5_000));
+			let res = record_result(&store, &result, Some(5_000));
 			assert_eq!(Ok(DataStoreUpdateResult::Updated), res);
 			let payment = store.get(&id).unwrap();
 			assert_eq!(ended, payment.status);
@@ -946,8 +984,33 @@ mod tests {
 			));
 
 			// LDK may tell it again.
-			let res = store.record_result(&result, Some(5_000));
+			let res = record_result(&store, &result, Some(5_000));
 			assert_eq!(Ok(DataStoreUpdateResult::Unchanged), res);
+		}
+	}
+
+	#[test]
+	fn repeated_result_is_told_only_if_that_failed_before() {
+		for stored in [None, Some(sent_payment(1, PaymentStatus::Pending))] {
+			for ended in [PaymentStatus::Succeeded, PaymentStatus::Failed] {
+				let store = payment_store(
+					stored.clone().into_iter().collect(),
+					Arc::new(InMemoryStore::new()),
+				);
+				let id = PaymentId([1; 32]);
+				let result = result(id, PaymentHash(id.0), ended);
+
+				let failing = Err(Error::PersistenceFailed);
+				let res = record_and_tell(&store, &result, Some(1_000), failing);
+				assert_eq!((Err(Error::PersistenceFailed), true), res);
+				assert_eq!(stored, store.get(&id));
+
+				let res = record_and_tell(&store, &result, Some(1_000), Ok(()));
+				assert_eq!((Ok(DataStoreUpdateResult::Updated), true), res);
+				let res = record_and_tell(&store, &result, Some(1_000), Ok(()));
+				assert_eq!((Ok(DataStoreUpdateResult::Unchanged), false), res);
+				assert_eq!(Some(ended), status(&store, 1));
+			}
 		}
 	}
 
@@ -959,12 +1022,13 @@ mod tests {
 			Arc::new(InMemoryStore::new()),
 		);
 		let failed = result(id, PaymentHash(id.0), PaymentStatus::Failed);
-		assert_eq!(Ok(DataStoreUpdateResult::Unchanged), store.record_result(&failed, None));
+		assert_eq!(Ok(DataStoreUpdateResult::Unchanged), record_result(&store, &failed, None));
 		assert_eq!(Some(PaymentStatus::Succeeded), status(&store, 1));
 
 		let store = payment_store(Vec::new(), Arc::new(InMemoryStore::new()));
 		let paid = result(id, PaymentHash([9; 32]), PaymentStatus::Succeeded);
-		assert_eq!(Ok(DataStoreUpdateResult::NotFound), store.record_result(&paid, Some(5_000)));
+		let res = record_and_tell(&store, &paid, Some(5_000), Ok(()));
+		assert_eq!((Ok(DataStoreUpdateResult::NotFound), true), res);
 		assert_eq!(None, store.get(&id));
 	}
 

@@ -1789,9 +1789,16 @@ where
 					..PaymentDetailsUpdate::new(payment_id)
 				};
 
-				match self.payment_store.record_result(&update, amount_msat) {
+				let event = Event::PaymentSuccessful {
+					payment_id: Some(payment_id),
+					payment_hash,
+					payment_preimage: Some(payment_preimage),
+					fee_paid_msat,
+				};
+				let tell = self.event_queue.add_event(event);
+				match self.payment_store.record_result(&update, amount_msat, tell).await {
 					Ok(DataStoreUpdateResult::Updated | DataStoreUpdateResult::NotFound) => {
-						// Payment was newly updated or isn't known - emit PaymentSuccessful event
+						// Payment was newly updated or isn't known - PaymentSuccessful event was emitted
 						let amount_msat = self
 							.payment_store
 							.get(&payment_id)
@@ -1811,20 +1818,7 @@ where
 							hex_utils::to_string(&payment_hash.0),
 							hex_utils::to_string(&payment_preimage.0)
 						);
-						let event = Event::PaymentSuccessful {
-							payment_id: Some(payment_id),
-							payment_hash,
-							payment_preimage: Some(payment_preimage),
-							fee_paid_msat,
-						};
-
-						match self.event_queue.add_event(event).await {
-							Ok(_) => return Ok(()),
-							Err(e) => {
-								log_error!(self.logger, "Failed to push to event queue: {}", e);
-								return Err(ReplayEvent());
-							},
-						};
+						return Ok(());
 					},
 					Ok(DataStoreUpdateResult::Unchanged) => {
 						// Payment was already Succeeded - this is a replayed event
@@ -1836,7 +1830,12 @@ where
 						return Ok(());
 					},
 					Err(e) => {
-						log_error!(self.logger, "Failed to access payment store: {}", e);
+						log_error!(
+							self.logger,
+							"Failed to store the result of payment {} or to push its event: {}",
+							payment_id,
+							e
+						);
 						return Err(ReplayEvent());
 					},
 				};
@@ -1854,22 +1853,14 @@ where
 					status: Some(PaymentStatus::Failed),
 					..PaymentDetailsUpdate::new(payment_id)
 				};
-				match self.payment_store.record_result(&update, None) {
+				let event =
+					Event::PaymentFailed { payment_id: Some(payment_id), payment_hash, reason };
+				let tell = self.event_queue.add_event(event);
+				match self.payment_store.record_result(&update, None, tell).await {
 					Ok(DataStoreUpdateResult::Updated | DataStoreUpdateResult::NotFound) => {
-						// Payment was newly updated to Failed or isn't known - emit PaymentFailed event.
-						// It isn't a probe, for which LDK only tells of ProbeFailed.
-						let event = Event::PaymentFailed {
-							payment_id: Some(payment_id),
-							payment_hash,
-							reason,
-						};
-						match self.event_queue.add_event(event).await {
-							Ok(_) => return Ok(()),
-							Err(e) => {
-								log_error!(self.logger, "Failed to push to event queue: {}", e);
-								return Err(ReplayEvent());
-							},
-						};
+						// Payment was newly updated to Failed or isn't known - PaymentFailed event was
+						// emitted. It isn't a probe, for which LDK only tells of ProbeFailed.
+						return Ok(());
 					},
 					Ok(DataStoreUpdateResult::Unchanged) => {
 						// Payment was already Failed or Succeeded - this event tells nothing new
@@ -1881,7 +1872,12 @@ where
 						return Ok(());
 					},
 					Err(e) => {
-						log_error!(self.logger, "Failed to access payment store: {}", e);
+						log_error!(
+							self.logger,
+							"Failed to store the result of payment {} or to push its event: {}",
+							payment_id,
+							e
+						);
 						return Err(ReplayEvent());
 					},
 				};
