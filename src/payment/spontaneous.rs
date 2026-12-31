@@ -18,7 +18,9 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use crate::config::{Config, LDK_PAYMENT_RETRY_TIMEOUT};
 use crate::error::Error;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+use crate::payment::store::{
+	NotSent, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
 use crate::types::{ChannelManager, CustomTlvRecord, KeysManager, PaymentStore};
 use crate::ProbeHandle;
 
@@ -136,57 +138,40 @@ impl SpontaneousPayment {
 			None => RecipientOnionFields::spontaneous_empty(),
 		};
 
-		match self.channel_manager.send_spontaneous_payment(
-			Some(payment_preimage),
-			recipient_fields,
-			PaymentId(payment_hash.0),
-			route_params,
-			Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT),
-		) {
-			Ok(_hash) => {
-				log_info!(self.logger, "Initiated sending {}msat to {}.", amount_msat, node_id);
+		let kind =
+			PaymentKind::Spontaneous { hash: payment_hash, preimage: Some(payment_preimage) };
+		let payment = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-				let kind = PaymentKind::Spontaneous {
-					hash: payment_hash,
-					preimage: Some(payment_preimage),
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.payment_store.insert(payment)?;
-
-				Ok(payment_id)
-			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Spontaneous {
-							hash: payment_hash,
-							preimage: Some(payment_preimage),
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
-			},
-		}
+		self.payment_store.insert_and_send(payment, || {
+			match self.channel_manager.send_spontaneous_payment(
+				Some(payment_preimage),
+				recipient_fields,
+				payment_id,
+				route_params,
+				Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT),
+			) {
+				Ok(_hash) => {
+					log_info!(self.logger, "Initiated sending {}msat to {}.", amount_msat, node_id);
+					Ok(())
+				},
+				Err(e) => {
+					log_error!(self.logger, "Failed to send payment: {:?}", e);
+					match e {
+						RetryableSendFailure::DuplicatePayment => {
+							Err(NotSent::Refused(Error::DuplicatePayment))
+						},
+						_ => Err(NotSent::Failed(Error::PaymentSendingFailed)),
+					}
+				},
+			}
+		})
 	}
 
 	/// Sends payment probes over all paths of a route that would be used to pay the given

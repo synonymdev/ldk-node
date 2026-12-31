@@ -25,7 +25,8 @@ use common::{
 	expect_splice_pending_event, generate_blocks_and_wait, open_channel, open_channel_push_amt,
 	premine_and_distribute_funds, premine_blocks, prepare_rbf, random_config,
 	random_listening_addresses, setup_bitcoind_and_electrsd, setup_builder, setup_node,
-	setup_node_for_async_payments, setup_two_nodes, wait_for_tx, TestChainSource, TestSyncStore,
+	setup_node_for_async_payments, setup_two_nodes, wait_for_tx, TestChainSource, TestStoreType,
+	TestSyncStore,
 };
 use ldk_node::config::{AddressType, AsyncPaymentsRole, ElectrumSyncConfig, EsploraSyncConfig};
 use ldk_node::liquidity::LSPS2ServiceConfig;
@@ -1603,6 +1604,75 @@ async fn do_force_close_claims_pending_htlc_on_chain(address_type_b: AddressType
 	}
 	assert!(claimed, "HTLC was not claimed on-chain: {:?}", node_b.list_balances());
 	expect_payment_successful_event!(node_a, Some(payment_id), None);
+}
+
+// LDK knows of a payment that the payment store lacks. The entry comes back with a restart, or with
+// the payment's result at the latest, which is told either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn payment_missing_in_store_is_restored() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::Esplora(&electrsd);
+	let mut config_a = random_config(true);
+	config_a.store_type = TestStoreType::Sqlite;
+	let mut node_a = setup_node(&chain_source, config_a.clone(), None);
+	let node_b = setup_node(&chain_source, random_config(true), None);
+
+	let address_a = node_a.onchain_payment().new_address().unwrap();
+	let address_b = node_b.onchain_payment().new_address().unwrap();
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![address_a, address_b],
+		Amount::from_sat(5_000_000),
+	)
+	.await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	open_channel(&node_a, &node_b, 4_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	node_a.sync_wallets().unwrap();
+	node_b.sync_wallets().unwrap();
+	expect_channel_ready_event!(node_a, node_b.node_id());
+	expect_channel_ready_event!(node_b, node_a.node_id());
+
+	for (restarts, seed) in [(true, 45u8), (false, 46u8)] {
+		let amount_msat = 100_000_000;
+		let preimage = PaymentPreimage([seed; 32]);
+		let payment_hash: PaymentHash = preimage.into();
+		let description =
+			Bolt11InvoiceDescription::Direct(Description::new(String::from("held")).unwrap())
+				.into();
+		let invoice = node_b
+			.bolt11_payment()
+			.receive_for_hash(amount_msat, &description, 3600, payment_hash)
+			.unwrap();
+		let payment_id = node_a.bolt11_payment().send(&invoice, None).unwrap();
+		let claimable_amount_msat =
+			expect_payment_claimable_event!(node_b, payment_id, payment_hash, amount_msat);
+		node_a.remove_payment(&payment_id).unwrap();
+
+		if restarts {
+			node_a.stop().unwrap();
+			drop(node_a);
+			node_a = setup_node(&chain_source, config_a.clone(), None);
+			let payment = node_a.payment(&payment_id).unwrap();
+			assert_eq!(payment.status, PaymentStatus::Pending);
+			assert_eq!(payment.amount_msat, Some(amount_msat));
+			assert_eq!(payment.direction, PaymentDirection::Outbound);
+			let node_b_address = node_b.listening_addresses().unwrap().first().unwrap().clone();
+			node_a.connect(node_b.node_id(), node_b_address, true).unwrap();
+		}
+
+		node_b
+			.bolt11_payment()
+			.claim_for_hash(payment_hash, claimable_amount_msat, preimage)
+			.unwrap();
+		expect_payment_received_event!(node_b, claimable_amount_msat);
+		expect_payment_successful_event!(node_a, Some(payment_id), None);
+		let payment = node_a.payment(&payment_id).unwrap();
+		assert_eq!(payment.status, PaymentStatus::Succeeded);
+		assert_eq!(payment.amount_msat, Some(amount_msat));
+	}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

@@ -27,7 +27,9 @@ use crate::config::{AsyncPaymentsRole, Config, LDK_PAYMENT_RETRY_TIMEOUT};
 use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_wrap};
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
-use crate::payment::store::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+use crate::payment::store::{
+	NotSent, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
 use crate::types::{ChannelManager, PaymentStore};
 
 #[cfg(not(feature = "uniffi"))]
@@ -112,70 +114,52 @@ impl Bolt12Payment {
 			retry_strategy,
 			route_params_config: route_parameters,
 		};
-		let res = if let Some(quantity) = quantity {
-			self.channel_manager
-				.pay_for_offer_with_quantity(&offer, None, payment_id, params, quantity)
-		} else {
-			self.channel_manager.pay_for_offer(&offer, None, payment_id, params)
+		let kind = PaymentKind::Bolt12Offer {
+			hash: None,
+			preimage: None,
+			secret: None,
+			offer_id: offer.id(),
+			payer_note: payer_note.map(UntrustedString),
+			quantity,
 		};
+		let payment = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(offer_amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-		match res {
-			Ok(()) => {
-				let payee_pubkey = offer.issuer_signing_pubkey();
-				log_info!(
-					self.logger,
-					"Initiated sending {}msat to {:?}",
-					offer_amount_msat,
-					payee_pubkey
-				);
+		self.payment_store.insert_and_send(payment, || {
+			let res = if let Some(quantity) = quantity {
+				self.channel_manager
+					.pay_for_offer_with_quantity(&offer, None, payment_id, params, quantity)
+			} else {
+				self.channel_manager.pay_for_offer(&offer, None, payment_id, params)
+			};
 
-				let kind = PaymentKind::Bolt12Offer {
-					hash: None,
-					preimage: None,
-					secret: None,
-					offer_id: offer.id(),
-					payer_note: payer_note.map(UntrustedString),
-					quantity,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(offer_amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.payment_store.insert(payment)?;
-
-				Ok(payment_id)
-			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to send invoice request: {:?}", e);
-				match e {
-					Bolt12SemanticError::DuplicatePaymentId => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Bolt12Offer {
-							hash: None,
-							preimage: None,
-							secret: None,
-							offer_id: offer.id(),
-							payer_note: payer_note.map(UntrustedString),
-							quantity,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(offer_amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.payment_store.insert(payment)?;
-						Err(Error::InvoiceRequestCreationFailed)
-					},
-				}
-			},
-		}
+			match res {
+				Ok(()) => {
+					log_info!(
+						self.logger,
+						"Initiated sending {}msat to {:?}",
+						offer_amount_msat,
+						offer.issuer_signing_pubkey()
+					);
+					Ok(())
+				},
+				Err(e) => {
+					log_error!(self.logger, "Failed to send invoice request: {:?}", e);
+					match e {
+						Bolt12SemanticError::DuplicatePaymentId => {
+							Err(NotSent::Refused(Error::DuplicatePayment))
+						},
+						_ => Err(NotSent::Failed(Error::InvoiceRequestCreationFailed)),
+					}
+				},
+			}
+		})
 	}
 
 	/// Send a payment given an offer and an amount in millisatoshi.
@@ -228,75 +212,57 @@ impl Bolt12Payment {
 			retry_strategy,
 			route_params_config: route_parameters,
 		};
-		let res = if let Some(quantity) = quantity {
-			self.channel_manager.pay_for_offer_with_quantity(
-				&offer,
-				Some(amount_msat),
-				payment_id,
-				params,
-				quantity,
-			)
-		} else {
-			self.channel_manager.pay_for_offer(&offer, Some(amount_msat), payment_id, params)
+		let kind = PaymentKind::Bolt12Offer {
+			hash: None,
+			preimage: None,
+			secret: None,
+			offer_id: offer.id(),
+			payer_note: payer_note.map(UntrustedString),
+			quantity,
 		};
+		let payment = PaymentDetails::new(
+			payment_id,
+			kind,
+			Some(amount_msat),
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-		match res {
-			Ok(()) => {
-				let payee_pubkey = offer.issuer_signing_pubkey();
-				log_info!(
-					self.logger,
-					"Initiated sending {}msat to {:?}",
-					amount_msat,
-					payee_pubkey
-				);
-
-				let kind = PaymentKind::Bolt12Offer {
-					hash: None,
-					preimage: None,
-					secret: None,
-					offer_id: offer.id(),
-					payer_note: payer_note.map(UntrustedString),
-					quantity,
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
+		self.payment_store.insert_and_send(payment, || {
+			let res = if let Some(quantity) = quantity {
+				self.channel_manager.pay_for_offer_with_quantity(
+					&offer,
 					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.payment_store.insert(payment)?;
+					payment_id,
+					params,
+					quantity,
+				)
+			} else {
+				self.channel_manager.pay_for_offer(&offer, Some(amount_msat), payment_id, params)
+			};
 
-				Ok(payment_id)
-			},
-			Err(e) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					Bolt12SemanticError::DuplicatePaymentId => Err(Error::DuplicatePayment),
-					_ => {
-						let kind = PaymentKind::Bolt12Offer {
-							hash: None,
-							preimage: None,
-							secret: None,
-							offer_id: offer.id(),
-							payer_note: payer_note.map(UntrustedString),
-							quantity,
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
-			},
-		}
+			match res {
+				Ok(()) => {
+					log_info!(
+						self.logger,
+						"Initiated sending {}msat to {:?}",
+						amount_msat,
+						offer.issuer_signing_pubkey()
+					);
+					Ok(())
+				},
+				Err(e) => {
+					log_error!(self.logger, "Failed to send payment: {:?}", e);
+					match e {
+						Bolt12SemanticError::DuplicatePaymentId => {
+							Err(NotSent::Refused(Error::DuplicatePayment))
+						},
+						_ => Err(NotSent::Failed(Error::PaymentSendingFailed)),
+					}
+				},
+			}
+		})
 	}
 
 	pub(crate) fn receive_inner(

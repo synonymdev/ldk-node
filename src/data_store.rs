@@ -72,6 +72,46 @@ where
 		Ok(updated)
 	}
 
+	/// Inserts `object` unless `keep` holds for the object already stored under its ID. Returns
+	/// whether it was inserted, and what was stored before.
+	pub(crate) fn insert_unless<F: FnOnce(&SO) -> bool>(
+		&self, object: SO, keep: F,
+	) -> Result<(bool, Option<SO>), Error> {
+		let mut locked_objects = self.objects.lock().unwrap();
+
+		let stored = locked_objects.get(&object.id()).cloned();
+		if stored.as_ref().map_or(false, keep) {
+			return Ok((false, stored));
+		}
+		self.persist(&object)?;
+		locked_objects.insert(object.id(), object);
+		Ok((true, stored))
+	}
+
+	/// Stores `replacement` in place of `object`, or nothing if that is `None`. Does nothing if
+	/// something other than `object` is stored under its ID by now. Returns whether it was replaced.
+	pub(crate) fn replace_unchanged(
+		&self, object: &SO, replacement: Option<SO>,
+	) -> Result<bool, Error>
+	where
+		SO: PartialEq,
+	{
+		let mut locked_objects = self.objects.lock().unwrap();
+
+		let id = object.id();
+		if locked_objects.get(&id) != Some(object) {
+			return Ok(false);
+		}
+		if let Some(replacement) = replacement {
+			self.persist(&replacement)?;
+			locked_objects.insert(id, replacement);
+		} else {
+			self.remove_persisted(&id)?;
+			locked_objects.remove(&id);
+		}
+		Ok(true)
+	}
+
 	pub(crate) fn insert_or_update(&self, object: SO) -> Result<bool, Error> {
 		let mut locked_objects = self.objects.lock().unwrap();
 
@@ -97,27 +137,11 @@ where
 	}
 
 	pub(crate) fn remove(&self, id: &SO::Id) -> Result<(), Error> {
-		let removed = self.objects.lock().unwrap().remove(id).is_some();
-		if removed {
-			let store_key = id.encode_to_hex_str();
-			KVStoreSync::remove(
-				&*self.kv_store,
-				&self.primary_namespace,
-				&self.secondary_namespace,
-				&store_key,
-				false,
-			)
-			.map_err(|e| {
-				log_error!(
-					self.logger,
-					"Removing object data for key {}/{}/{} failed due to: {}",
-					&self.primary_namespace,
-					&self.secondary_namespace,
-					store_key,
-					e
-				);
-				Error::PersistenceFailed
-			})?;
+		let mut locked_objects = self.objects.lock().unwrap();
+
+		if locked_objects.contains_key(id) {
+			self.remove_persisted(id)?;
+			locked_objects.remove(id);
 		}
 		Ok(())
 	}
@@ -127,23 +151,57 @@ where
 	}
 
 	pub(crate) fn update(&self, update: &SO::Update) -> Result<DataStoreUpdateResult, Error> {
+		self.update_or_create(update, |_| false, || None).map(|(res, _)| res)
+	}
+
+	/// Updates the object stored under the ID of `update` unless `keep` holds for it. If there is
+	/// none, the one that `create` gives, if any, is updated and stored. Returns it if it changed.
+	pub(crate) fn update_or_create<K: FnOnce(&SO) -> bool, C: FnOnce() -> Option<SO>>(
+		&self, update: &SO::Update, keep: K, create: C,
+	) -> Result<(DataStoreUpdateResult, Option<SO>), Error> {
 		let mut locked_objects = self.objects.lock().unwrap();
 
-		if let Some(object) = locked_objects.get_mut(&update.id()) {
-			let updated = object.update(update);
-			if updated {
-				self.persist(&object)?;
-				Ok(DataStoreUpdateResult::Updated)
-			} else {
-				Ok(DataStoreUpdateResult::Unchanged)
-			}
-		} else {
-			Ok(DataStoreUpdateResult::NotFound)
+		let stored = locked_objects.get(&update.id());
+		if stored.map_or(false, keep) {
+			return Ok((DataStoreUpdateResult::Unchanged, None));
 		}
+		let is_new = stored.is_none();
+		let Some(mut object) = stored.cloned().or_else(create) else {
+			return Ok((DataStoreUpdateResult::NotFound, None));
+		};
+		if !object.update(update) && !is_new {
+			return Ok((DataStoreUpdateResult::Unchanged, None));
+		}
+		// Only changed once it is persisted, so that a failed update can be repeated.
+		self.persist(&object)?;
+		locked_objects.insert(update.id(), object.clone());
+		Ok((DataStoreUpdateResult::Updated, Some(object)))
 	}
 
 	pub(crate) fn list_filter<F: FnMut(&&SO) -> bool>(&self, f: F) -> Vec<SO> {
 		self.objects.lock().unwrap().values().filter(f).cloned().collect::<Vec<SO>>()
+	}
+
+	fn remove_persisted(&self, id: &SO::Id) -> Result<(), Error> {
+		let store_key = id.encode_to_hex_str();
+		KVStoreSync::remove(
+			&*self.kv_store,
+			&self.primary_namespace,
+			&self.secondary_namespace,
+			&store_key,
+			false,
+		)
+		.map_err(|e| {
+			log_error!(
+				self.logger,
+				"Removing object data for key {}/{}/{} failed due to: {}",
+				&self.primary_namespace,
+				&self.secondary_namespace,
+				store_key,
+				e
+			);
+			Error::PersistenceFailed
+		})
 	}
 
 	fn persist(&self, object: &SO) -> Result<(), Error> {
@@ -323,5 +381,62 @@ mod tests {
 		assert_eq!(Err(Error::PersistenceFailed), data_store.insert_or_update(new_object));
 		assert_eq!(None, data_store.get(&new_id));
 		assert_eq!(Err(Error::PersistenceFailed), data_store.insert_or_update(new_object));
+	}
+
+	#[test]
+	fn nothing_changes_after_write_failure() {
+		let store: Arc<DynStore> = Arc::new(TestStore::new(true));
+		let logger = Arc::new(TestLogger::new());
+		let id = TestObjectId { id: [42u8; 4] };
+		let original = TestObject { id, data: [1u8; 3] };
+		let data_store = DataStore::new(
+			vec![original],
+			"datastore_retry_primary".to_string(),
+			"datastore_retry_secondary".to_string(),
+			store,
+			logger,
+		);
+
+		let update = TestObjectUpdate { id, data: [2u8; 3] };
+		for _ in 0..2 {
+			assert_eq!(Err(Error::PersistenceFailed), data_store.update(&update));
+			assert_eq!(Some(original), data_store.get(&id));
+		}
+
+		let new_object = TestObject { id, data: [3u8; 3] };
+		assert_eq!(Err(Error::PersistenceFailed), data_store.insert_unless(new_object, |_| false));
+		assert_eq!(Some(original), data_store.get(&id));
+		assert_eq!(Ok((false, Some(original))), data_store.insert_unless(new_object, |_| true));
+
+		let replaced = data_store.replace_unchanged(&original, Some(new_object));
+		assert_eq!(Err(Error::PersistenceFailed), replaced);
+		assert_eq!(Err(Error::PersistenceFailed), data_store.replace_unchanged(&original, None));
+		assert_eq!(Err(Error::PersistenceFailed), data_store.remove(&id));
+		assert_eq!(Some(original), data_store.get(&id));
+	}
+
+	#[test]
+	fn only_the_unchanged_object_is_replaced() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let id = TestObjectId { id: [42u8; 4] };
+		let original = TestObject { id, data: [1u8; 3] };
+		let changed = TestObject { id, data: [2u8; 3] };
+		let data_store = DataStore::new(
+			vec![changed],
+			"datastore_replace_primary".to_string(),
+			"datastore_replace_secondary".to_string(),
+			store,
+			Arc::new(TestLogger::new()),
+		);
+
+		for replacement in [Some(original), None] {
+			assert_eq!(Ok(false), data_store.replace_unchanged(&original, replacement));
+			assert_eq!(Some(changed), data_store.get(&id));
+		}
+
+		assert_eq!(Ok(true), data_store.replace_unchanged(&changed, Some(original)));
+		assert_eq!(Some(original), data_store.get(&id));
+		assert_eq!(Ok(true), data_store.replace_unchanged(&original, None));
+		assert_eq!(None, data_store.get(&id));
 	}
 }

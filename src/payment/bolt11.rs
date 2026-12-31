@@ -32,7 +32,7 @@ use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::LiquiditySource;
 use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::payment::store::{
-	LSPFeeLimits, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind,
+	LSPFeeLimits, NotSent, PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind,
 	PaymentStatus,
 };
 use crate::peer_store::{PeerInfo, PeerStore};
@@ -107,107 +107,14 @@ impl Bolt11Payment {
 		}
 
 		let invoice = maybe_deref(invoice);
-		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
-		let payment_id = PaymentId(invoice.payment_hash().to_byte_array());
-		if let Some(payment) = self.payment_store.get(&payment_id) {
-			if payment.status == PaymentStatus::Pending
-				|| payment.status == PaymentStatus::Succeeded
-			{
-				log_error!(self.logger, "Payment error: an invoice must not be paid twice.");
-				return Err(Error::DuplicatePayment);
-			}
+		if invoice.amount_milli_satoshis().is_none() {
+			log_error!(self.logger,
+				"Failed to send payment due to the given invoice being \"zero-amount\". Please use send_using_amount instead."
+			);
+			return Err(Error::InvalidInvoice);
 		}
 
-		let route_parameters =
-			route_parameters.or(self.config.route_parameters).unwrap_or_default();
-		let retry_strategy = Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT);
-		let payment_secret = Some(*invoice.payment_secret());
-
-		match self.channel_manager.pay_for_bolt11_invoice(
-			invoice,
-			payment_id,
-			None,
-			route_parameters,
-			retry_strategy,
-		) {
-			Ok(()) => {
-				let payee_pubkey = invoice.recover_payee_pub_key();
-				let amt_msat = invoice.amount_milli_satoshis().unwrap();
-				log_info!(self.logger, "Initiated sending {}msat to {}", amt_msat, payee_pubkey);
-
-				// Extract description from the invoice
-				let description = match invoice.description() {
-					lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(desc) => {
-						Some(desc.to_string())
-					},
-					lightning_invoice::Bolt11InvoiceDescriptionRef::Hash(hash) => {
-						Some(crate::hex_utils::to_string(hash.0.as_ref()))
-					},
-				};
-
-				let kind = PaymentKind::Bolt11 {
-					hash: payment_hash,
-					preimage: None,
-					secret: payment_secret,
-					description,
-					bolt11: Some(invoice.to_string()),
-				};
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					invoice.amount_milli_satoshis(),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-
-				self.payment_store.insert(payment)?;
-
-				Ok(payment_id)
-			},
-			Err(Bolt11PaymentError::InvalidAmount) => {
-				log_error!(self.logger,
-					"Failed to send payment due to the given invoice being \"zero-amount\". Please use send_using_amount instead."
-				);
-				return Err(Error::InvalidInvoice);
-			},
-			Err(Bolt11PaymentError::SendingFailed(e)) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						// Extract description from the invoice
-						let description = match invoice.description() {
-							lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(desc) => {
-								Some(desc.to_string())
-							},
-							lightning_invoice::Bolt11InvoiceDescriptionRef::Hash(hash) => {
-								Some(crate::hex_utils::to_string(hash.0.as_ref()))
-							},
-						};
-
-						let kind = PaymentKind::Bolt11 {
-							hash: payment_hash,
-							preimage: None,
-							secret: payment_secret,
-							description,
-							bolt11: Some(invoice.to_string()),
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							invoice.amount_milli_satoshis(),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
-			},
-		}
+		self.send_inner(invoice, None, route_parameters)
 	}
 
 	/// Send a payment given an invoice and an amount in millisatoshis.
@@ -237,6 +144,13 @@ impl Bolt11Payment {
 			}
 		}
 
+		self.send_inner(invoice, Some(amount_msat), route_parameters)
+	}
+
+	fn send_inner(
+		&self, invoice: &LdkBolt11Invoice, amount_msat: Option<u64>,
+		route_parameters: Option<RouteParametersConfig>,
+	) -> Result<PaymentId, Error> {
 		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
 		let payment_id = PaymentId(invoice.payment_hash().to_byte_array());
 		if let Some(payment) = self.payment_store.get(&payment_id) {
@@ -251,98 +165,67 @@ impl Bolt11Payment {
 		let route_parameters =
 			route_parameters.or(self.config.route_parameters).unwrap_or_default();
 		let retry_strategy = Retry::Timeout(LDK_PAYMENT_RETRY_TIMEOUT);
-		let payment_secret = Some(*invoice.payment_secret());
 
-		match self.channel_manager.pay_for_bolt11_invoice(
-			invoice,
+		// Extract description from the invoice
+		let description = match invoice.description() {
+			lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(desc) => Some(desc.to_string()),
+			lightning_invoice::Bolt11InvoiceDescriptionRef::Hash(hash) => {
+				Some(crate::hex_utils::to_string(hash.0.as_ref()))
+			},
+		};
+
+		let kind = PaymentKind::Bolt11 {
+			hash: payment_hash,
+			preimage: None,
+			secret: Some(*invoice.payment_secret()),
+			description,
+			bolt11: Some(invoice.to_string()),
+		};
+		let sent_amount_msat = amount_msat.or(invoice.amount_milli_satoshis());
+		let payment = PaymentDetails::new(
 			payment_id,
-			Some(amount_msat),
-			route_parameters,
-			retry_strategy,
-		) {
-			Ok(()) => {
-				let payee_pubkey = invoice.recover_payee_pub_key();
-				log_info!(
-					self.logger,
-					"Initiated sending {} msat to {}",
-					amount_msat,
-					payee_pubkey
-				);
+			kind,
+			sent_amount_msat,
+			None,
+			PaymentDirection::Outbound,
+			PaymentStatus::Pending,
+		);
 
-				// Extract description from the invoice
-				let description = match invoice.description() {
-					lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(desc) => {
-						Some(desc.to_string())
-					},
-					lightning_invoice::Bolt11InvoiceDescriptionRef::Hash(hash) => {
-						Some(crate::hex_utils::to_string(hash.0.as_ref()))
-					},
-				};
-
-				let kind = PaymentKind::Bolt11 {
-					hash: payment_hash,
-					preimage: None,
-					secret: payment_secret,
-					description,
-					bolt11: Some(invoice.to_string()),
-				};
-
-				let payment = PaymentDetails::new(
-					payment_id,
-					kind,
-					Some(amount_msat),
-					None,
-					PaymentDirection::Outbound,
-					PaymentStatus::Pending,
-				);
-				self.payment_store.insert(payment)?;
-
-				Ok(payment_id)
-			},
-			Err(Bolt11PaymentError::InvalidAmount) => {
-				log_error!(
-					self.logger,
-					"Failed to send payment due to amount given being insufficient."
-				);
-				return Err(Error::InvalidInvoice);
-			},
-			Err(Bolt11PaymentError::SendingFailed(e)) => {
-				log_error!(self.logger, "Failed to send payment: {:?}", e);
-				match e {
-					RetryableSendFailure::DuplicatePayment => Err(Error::DuplicatePayment),
-					_ => {
-						// Extract description from the invoice
-						let description = match invoice.description() {
-							lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(desc) => {
-								Some(desc.to_string())
-							},
-							lightning_invoice::Bolt11InvoiceDescriptionRef::Hash(hash) => {
-								Some(crate::hex_utils::to_string(hash.0.as_ref()))
-							},
-						};
-
-						let kind = PaymentKind::Bolt11 {
-							hash: payment_hash,
-							preimage: None,
-							secret: payment_secret,
-							description,
-							bolt11: Some(invoice.to_string()),
-						};
-						let payment = PaymentDetails::new(
-							payment_id,
-							kind,
-							Some(amount_msat),
-							None,
-							PaymentDirection::Outbound,
-							PaymentStatus::Failed,
-						);
-
-						self.payment_store.insert(payment)?;
-						Err(Error::PaymentSendingFailed)
-					},
-				}
-			},
-		}
+		self.payment_store.insert_and_send(payment, || {
+			match self.channel_manager.pay_for_bolt11_invoice(
+				invoice,
+				payment_id,
+				amount_msat,
+				route_parameters,
+				retry_strategy,
+			) {
+				Ok(()) => {
+					log_info!(
+						self.logger,
+						"Initiated sending {}msat to {}",
+						sent_amount_msat.unwrap_or(0),
+						invoice.recover_payee_pub_key()
+					);
+					Ok(())
+				},
+				Err(Bolt11PaymentError::InvalidAmount) => {
+					log_error!(
+						self.logger,
+						"Failed to send payment due to amount given being insufficient."
+					);
+					Err(NotSent::Refused(Error::InvalidInvoice))
+				},
+				Err(Bolt11PaymentError::SendingFailed(e)) => {
+					log_error!(self.logger, "Failed to send payment: {:?}", e);
+					match e {
+						RetryableSendFailure::DuplicatePayment => {
+							Err(NotSent::Refused(Error::DuplicatePayment))
+						},
+						_ => Err(NotSent::Failed(Error::PaymentSendingFailed)),
+					}
+				},
+			}
+		})
 	}
 
 	/// Allows to attempt manually claiming payments with the given preimage that have previously
